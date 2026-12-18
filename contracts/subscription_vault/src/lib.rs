@@ -4190,6 +4190,31 @@ impl SubscriptionVault {
         merchant::get_merchant_config(&env, merchant)
     }
 
+    /// Attach a KYC attestation to a merchant. Admin only.
+    ///
+    /// Fails with `Error::KycAlreadyAttached` if an active KYC record is already
+    /// present for this merchant.
+    pub fn attach_merchant_kyc(
+        env: Env,
+        admin: Address,
+        merchant: Address,
+        attestation_hash: soroban_sdk::Bytes,
+    ) -> Result<(), Error> {
+        merchant::attach_merchant_kyc(&env, admin, merchant, attestation_hash)
+    }
+
+    /// Revoke a merchant's KYC attestation. Admin only.
+    ///
+    /// After revocation `withdraw_merchant_funds` returns `Error::Forbidden`.
+    /// Fails with `Error::NotFound` if no KYC record exists for this merchant.
+    pub fn revoke_merchant_kyc(
+        env: Env,
+        admin: Address,
+        merchant: Address,
+    ) -> Result<(), Error> {
+        merchant::revoke_merchant_kyc(&env, admin, merchant)
+    }
+
     /// Returns the on-chain storage schema version compiled into this binary.
     pub fn version(_env: Env) -> u32 {
         STORAGE_VERSION

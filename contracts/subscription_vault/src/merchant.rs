@@ -186,6 +186,88 @@ pub fn require_active_merchant_kyc(env: &Env, merchant: &Address) -> Result<(), 
     }
 }
 
+/// Attach a KYC attestation record to a merchant. Admin only.
+///
+/// Stores a [`MerchantKyc`] record with `status = true` under
+/// `DataKey::Kyc(KycKey::MerchantStatus(merchant))`.
+///
+/// # Errors
+/// - [`Error::Unauthorized`] if `admin` is not the stored admin.
+/// - [`Error::KycAlreadyAttached`] if an active KYC record already exists for
+///   this merchant. Revoke the existing record before re-attaching.
+pub fn attach_merchant_kyc(
+    env: &Env,
+    admin: Address,
+    merchant: Address,
+    attestation_hash: soroban_sdk::Bytes,
+) -> Result<(), Error> {
+    crate::admin::require_admin_auth(env, &admin)?;
+
+    let key = DataKey::Kyc(KycKey::MerchantStatus(merchant.clone()));
+    if let Some(existing) = env.storage().instance().get::<_, MerchantKyc>(&key) {
+        if existing.status {
+            return Err(Error::KycAlreadyAttached);
+        }
+    }
+
+    let kyc = MerchantKyc {
+        attestation_hash,
+        issued_at: env.ledger().timestamp(),
+        status: true,
+    };
+    env.storage().instance().set(&key, &kyc);
+
+    Ok(())
+}
+
+/// Revoke a merchant's KYC attestation. Admin only.
+///
+/// Sets `status = false` on the existing [`MerchantKyc`] record for `merchant`.
+/// After revocation the merchant's KYC is considered inactive: the charge-time
+/// guard (`require_active_merchant_kyc`) will reject new charges when
+/// `KycRequired` is enabled, and the withdrawal guard
+/// (`require_kyc_not_revoked`) will unconditionally block withdrawals.
+///
+/// # Errors
+/// - [`Error::Unauthorized`] if `admin` is not the stored admin.
+/// - [`Error::NotFound`] if no KYC record exists for this merchant.
+pub fn revoke_merchant_kyc(
+    env: &Env,
+    admin: Address,
+    merchant: Address,
+) -> Result<(), Error> {
+    crate::admin::require_admin_auth(env, &admin)?;
+
+    let key = DataKey::Kyc(KycKey::MerchantStatus(merchant.clone()));
+    let mut kyc = env
+        .storage()
+        .instance()
+        .get::<_, MerchantKyc>(&key)
+        .ok_or(Error::NotFound)?;
+
+    kyc.status = false;
+    env.storage().instance().set(&key, &kyc);
+
+    Ok(())
+}
+
+/// Rejects a withdrawal from a merchant whose KYC has been explicitly revoked.
+///
+/// Unlike `require_active_merchant_kyc` (which only fires when the global
+/// `KycRequired` flag is set), this check is **unconditional**: if a KYC
+/// record is present and `status == false`, the merchant is blocked from
+/// withdrawing regardless of the global flag.  A missing record (merchant
+/// never submitted KYC) is not treated as revocation and passes through.
+pub fn require_kyc_not_revoked(env: &Env, merchant: &Address) -> Result<(), Error> {
+    let key = DataKey::Kyc(KycKey::MerchantStatus(merchant.clone()));
+    if let Some(kyc) = env.storage().instance().get::<_, MerchantKyc>(&key) {
+        if !kyc.status {
+            return Err(Error::Forbidden);
+        }
+    }
+    Ok(())
+}
+
 pub fn pause_merchant(env: &Env, merchant: Address) -> Result<(), Error> {
     merchant.require_auth();
 
@@ -1181,6 +1263,9 @@ pub fn withdraw_merchant_funds_for_token(
     // CRITICAL SECURITY: Verify merchant is still approved under whitelist mode
     // Without this check, revoked merchants could withdraw all accumulated funds
     require_merchant_approved(env, &merchant)?;
+
+    // Block withdrawals for merchants whose KYC has been explicitly revoked.
+    require_kyc_not_revoked(env, &merchant)?;
 
     if let Some(config) = get_merchant_multisig_config(env, merchant.clone()) {
         let required_signers = config.threshold.min(config.signers.len() as u32);

@@ -1475,6 +1475,8 @@ pub enum Error {
     PlanDeprecated = 4015,
     /// The merchant does not have active KYC when KYC-required charging is enabled.
     KycRequired = 4016,
+    /// A KYC record has already been attached to this merchant; use revoke first.
+    KycAlreadyAttached = 4017,
 
     // --- Accounting (5000-5099) ---
     /// Insufficient balance in the subscription vault.
