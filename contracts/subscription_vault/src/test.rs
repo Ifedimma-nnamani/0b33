@@ -1703,6 +1703,7 @@ fn test_deposit_funds_event_payload() {
     assert_eq!(event_data.subscriber, subscriber);
     assert_eq!(event_data.amount, 15_000_000);
     assert_eq!(event_data.new_balance, 15_000_000);
+    assert_eq!(event_data.contract_id, client.address);
 }
 
 #[test]
@@ -4551,31 +4552,56 @@ fn test_withdraw_merchant_funds_reduces_default_bucket_and_emits_event() {
     let merchant = Address::generate(&env);
     let contract_id = client.address.clone();
 
+    // Initialize merchant config so the withdrawal guard passes.
+    client.try_initialize_merchant_config(
+        &merchant,
+        &merchant,
+        &0i32,
+        &0x1Fi32,
+        &None::<Address>,
+        &soroban_sdk::String::from_str(&env, "https://example.com"),
+    ).unwrap();
+
     seed_merchant_balance(&env, &contract_id, &merchant, &token, 9_000_000i128);
     soroban_sdk::token::StellarAssetClient::new(&env, &token).mint(&contract_id, &9_000_000i128);
 
-    env.as_contract(&contract_id, || {
-        crate::merchant::withdraw_merchant_funds(&env, merchant.clone(), 4_000_000i128)
-    })
-    .unwrap();
+    client.withdraw_merchant_funds(&merchant, &4_000_000i128);
 
     assert_eq!(client.get_merchant_balance(&merchant), 5_000_000i128);
 
-    let encoded: Val = MerchantWithdrawalEvent {
-        merchant: merchant.clone(),
-        token: token.clone(),
-        amount: 4_000_000i128,
-        remaining_balance: 5_000_000i128,
-        timestamp: env.ledger().timestamp(),
-        schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
-        contract_id: client.address.clone(),
-    }
-    .into_val(&env);
-    let event = MerchantWithdrawalEvent::try_from_val(&env, &encoded).unwrap();
-    assert_eq!(event.merchant, merchant);
-    assert_eq!(event.token, token);
-    assert_eq!(event.amount, 4_000_000i128);
-    assert_eq!(event.remaining_balance, 5_000_000i128);
+    // Find the MerchantWithdrawalEvent among all emitted events.
+    let all_events = env.events().all();
+    let withdrawal_event = all_events
+        .iter()
+        .find(|e| {
+            soroban_sdk::Symbol::try_from_val(&env, &e.1.get(0).unwrap_or(soroban_sdk::Val::VOID))
+                .map(|s: soroban_sdk::Symbol| s == crate::types::TOPIC_WITHDRAWN)
+                .unwrap_or(false)
+        })
+        .expect("No MerchantWithdrawalEvent emitted");
+
+    // Verify topics: (TOPIC_WITHDRAWN, merchant, token)
+    assert_eq!(withdrawal_event.0, contract_id);
+    assert_eq!(
+        soroban_sdk::Symbol::from_val(&env, &withdrawal_event.1.get(0).unwrap()),
+        crate::types::TOPIC_WITHDRAWN
+    );
+    assert_eq!(
+        Address::from_val(&env, &withdrawal_event.1.get(1).unwrap()),
+        merchant
+    );
+    assert_eq!(
+        Address::from_val(&env, &withdrawal_event.1.get(2).unwrap()),
+        token
+    );
+
+    // Verify payload fields.
+    let payload = MerchantWithdrawalEvent::from_val(&env, &withdrawal_event.2);
+    assert_eq!(payload.merchant, merchant);
+    assert_eq!(payload.token, token);
+    assert_eq!(payload.amount, 4_000_000i128);
+    assert_eq!(payload.remaining_balance, 5_000_000i128);
+    assert_eq!(payload.contract_id, contract_id);
 }
 
 #[test]
@@ -4662,6 +4688,17 @@ fn test_withdraw_merchant_funds_for_token_only_debits_requested_bucket_and_emits
     client.add_accepted_token(&admin, &token_b, &6);
 
     let merchant = Address::generate(&env);
+
+    // Initialize merchant config so the withdrawal guard passes.
+    client.try_initialize_merchant_config(
+        &merchant,
+        &merchant,
+        &0i32,
+        &0x1Fi32,
+        &None::<Address>,
+        &soroban_sdk::String::from_str(&env, "https://example.com"),
+    ).unwrap();
+
     seed_merchant_balance(&env, &contract_id, &merchant, &token_a, 5_000_000i128);
     seed_merchant_balance(&env, &contract_id, &merchant, &token_b, 7_000_000i128);
     soroban_sdk::token::StellarAssetClient::new(&env, &token_a).mint(&contract_id, &5_000_000i128);
@@ -4669,6 +4706,7 @@ fn test_withdraw_merchant_funds_for_token_only_debits_requested_bucket_and_emits
 
     client.withdraw_merchant_funds_for_token(&merchant, &token_b, &2_000_000i128);
 
+    // Balance for token_a must be untouched; token_b must have decreased.
     assert_eq!(
         client.get_merchant_balance_by_token(&merchant, &token_a),
         5_000_000i128
@@ -4678,21 +4716,39 @@ fn test_withdraw_merchant_funds_for_token_only_debits_requested_bucket_and_emits
         5_000_000i128
     );
 
-    let encoded: Val = MerchantWithdrawalEvent {
-        merchant: merchant.clone(),
-        token: token_b.clone(),
-        amount: 2_000_000i128,
-        remaining_balance: 5_000_000i128,
-        timestamp: env.ledger().timestamp(),
-        schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
-        contract_id: client.address.clone(),
-    }
-    .into_val(&env);
-    let event = MerchantWithdrawalEvent::try_from_val(&env, &encoded).unwrap();
-    assert_eq!(event.merchant, merchant);
-    assert_eq!(event.token, token_b);
-    assert_eq!(event.amount, 2_000_000i128);
-    assert_eq!(event.remaining_balance, 5_000_000i128);
+    // Find the MerchantWithdrawalEvent among all emitted events.
+    let all_events = env.events().all();
+    let withdrawal_event = all_events
+        .iter()
+        .find(|e| {
+            soroban_sdk::Symbol::try_from_val(&env, &e.1.get(0).unwrap_or(soroban_sdk::Val::VOID))
+                .map(|s: soroban_sdk::Symbol| s == crate::types::TOPIC_WITHDRAWN)
+                .unwrap_or(false)
+        })
+        .expect("No MerchantWithdrawalEvent emitted");
+
+    // Verify topics: (TOPIC_WITHDRAWN, merchant, token_b)
+    assert_eq!(withdrawal_event.0, contract_id);
+    assert_eq!(
+        soroban_sdk::Symbol::from_val(&env, &withdrawal_event.1.get(0).unwrap()),
+        crate::types::TOPIC_WITHDRAWN
+    );
+    assert_eq!(
+        Address::from_val(&env, &withdrawal_event.1.get(1).unwrap()),
+        merchant
+    );
+    assert_eq!(
+        Address::from_val(&env, &withdrawal_event.1.get(2).unwrap()),
+        token_b
+    );
+
+    // Verify payload fields.
+    let payload = MerchantWithdrawalEvent::from_val(&env, &withdrawal_event.2);
+    assert_eq!(payload.merchant, merchant);
+    assert_eq!(payload.token, token_b);
+    assert_eq!(payload.amount, 2_000_000i128);
+    assert_eq!(payload.remaining_balance, 5_000_000i128);
+    assert_eq!(payload.contract_id, contract_id);
 }
 
 #[test]

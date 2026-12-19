@@ -950,6 +950,7 @@ pub fn do_deposit_funds(
             new_balance: sub.prepaid_balance,
             timestamp: env.ledger().timestamp(),
             schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -2381,6 +2382,7 @@ fn bulk_deposit_one(
             new_balance,
             timestamp: env.ledger().timestamp(),
             schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
