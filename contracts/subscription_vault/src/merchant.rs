@@ -1305,6 +1305,20 @@ pub fn withdraw_merchant_funds(env: &Env, merchant: Address, amount: i128) -> Re
     withdraw_merchant_funds_for_token(env, merchant, token_addr, amount)
 }
 
+/// Rejects a merchant withdrawal when global KYC enforcement is enabled and the
+/// merchant has no verified KYC attestation.
+fn require_merchant_kyc_for_withdrawal(env: &Env, merchant: &Address) -> Result<(), Error> {
+    if !is_kyc_required(env) {
+        return Ok(());
+    }
+
+    let key = DataKey::MerchantKyc(KycKey::MerchantStatus(merchant.clone()));
+    match env.storage().instance().get::<_, MerchantKyc>(&key) {
+        Some(kyc) if kyc.status => Ok(()),
+        _ => Err(Error::Forbidden),
+    }
+}
+
 pub fn withdraw_merchant_funds_for_token(
     env: &Env,
     merchant: Address,
@@ -1317,8 +1331,9 @@ pub fn withdraw_merchant_funds_for_token(
     // Without this check, revoked merchants could withdraw all accumulated funds
     require_merchant_approved(env, &merchant)?;
 
-    // Block withdrawals for merchants whose KYC has been explicitly revoked.
-    require_kyc_not_revoked(env, &merchant)?;
+    // CRITICAL SECURITY: When global KYC enforcement is enabled, the merchant
+    // must hold a verified KYC attestation before any funds can be withdrawn.
+    require_merchant_kyc_for_withdrawal(env, &merchant)?;
 
     if let Some(config) = get_merchant_multisig_config(env, merchant.clone()) {
         let required_signers = config.threshold.min(config.signers.len() as u32);
