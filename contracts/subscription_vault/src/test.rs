@@ -11616,6 +11616,57 @@ fn test_init_writes_schema_version() {
 }
 
 #[test]
+fn test_init_reinitialization_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(SubscriptionVault, ());
+    let client = SubscriptionVaultClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+    let min_topup = 1_000_000i128;
+    let grace_period = 7 * 24 * 60 * 60;
+
+    client.init(&token, &6, &admin, &min_topup, &grace_period);
+
+    let res = client.try_init(&token, &6, &admin, &min_topup, &grace_period);
+    assert_eq!(res, Err(Ok(Error::AlreadyInitialized)));
+}
+
+#[test]
+fn test_subscription_id_counter_overflow_guard() {
+    let (env, client, _token, _admin) = setup_test_env();
+    seed_counter(&env, &client.address, u32::MAX);
+
+    let subscriber = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let res = client.try_create_subscription(
+        &subscriber,
+        &merchant,
+        &1_000_000i128,
+        &(30 * 24 * 60 * 60),
+        &false,
+        &None::<i128>,
+        &None::<u64>,
+        &None::<u32>,
+        &None::<Symbol>,
+        &false,
+    );
+    assert_eq!(res, Err(Ok(Error::SubscriptionLimitReached)));
+
+    // Counter must remain at u32::MAX and not wrap around to 0.
+    let stored_next_id: u32 = env.as_contract(&client.address, || {
+        env.storage()
+            .instance()
+            .get(&DataKey::NextId)
+            .unwrap_or(0)
+    });
+    assert_eq!(stored_next_id, u32::MAX);
+}
+
+#[test]
 fn test_migrate_same_version_is_noop_success() {
     // Calling migrate when stored == binary must return Ok and emit no event.
     let (env, client, _token, admin) = setup_test_env();
