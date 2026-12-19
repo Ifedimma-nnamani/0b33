@@ -40,12 +40,12 @@ A single Soroban contract that implements a **prepaid subscription vault** for r
 | `create_subscription` | `create_subscription(env: Env, subscriber: Address, merchant: Address, amount: i128, interval_seconds: u64, expiration: Option<u64>, usage_enabled: bool) -> u32` | subscriber | [lifecycle](docs/subscription_lifecycle.md) |
 | `deposit_funds` | `deposit_funds(env: Env, subscription_id: u32, subscriber: Address, amount: i128)` | subscriber | [lifecycle](docs/subscription_lifecycle.md) |
 | `charge_subscription` | `charge_subscription(env: Env, subscription_id: u32)` | admin | [lifecycle](docs/subscription_lifecycle.md) |
-| `batch_charge` | `batch_charge(env: Env, subscription_ids: Vec<u32>) -> BatchChargeResult` | admin | [lifecycle](docs/subscription_lifecycle.md) |
+| `batch_charge` | `batch_charge(env: Env, subscription_ids: Vec<u32>, idem_keys: Option<Vec<BytesN<32>>>, nonce: u64) -> Vec<BatchChargeResult>` | admin | [batch_charge](docs/batch_charge.md) |
 | `cancel_subscription` | `cancel_subscription(env: Env, subscription_id: u32, authorizer: Address)` | subscriber or merchant | [lifecycle](docs/subscription_lifecycle.md) |
 | `pause_subscription` | `pause_subscription(env: Env, subscription_id: u32, authorizer: Address)` | subscriber or merchant | [lifecycle](docs/subscription_lifecycle.md) |
 | `resume_subscription` | `resume_subscription(env: Env, subscription_id: u32, authorizer: Address)` | subscriber or merchant | [lifecycle](docs/subscription_lifecycle.md) |
 | `withdraw_merchant_funds` | `withdraw_merchant_funds(env: Env, merchant: Address, amount: i128)` | merchant | [lifecycle](docs/subscription_lifecycle.md) |
-| `withdraw_merchant_funds_for_token` | `withdraw_merchant_funds_for_token(env: Env, merchant: Address, token: Address, amount: i128)` | merchant | — |
+| `withdraw_merchant_funds_for_token` | `withdraw_merchant_funds_for_token(env: Env, merchant: Address, token: Address, amount: i128)` | merchant | [withdrawals](docs/withdrawals.md) |
 | `get_subscription` | `get_subscription(env: Env, subscription_id: u32) -> Subscription` | — | — |
 | `get_min_topup` | `get_min_topup(env: Env) -> i128` | — | — |
 
