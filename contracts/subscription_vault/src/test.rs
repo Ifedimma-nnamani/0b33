@@ -12618,3 +12618,67 @@ fn test_get_merchant_earnings_denormalizes_18_decimal_token() {
     assert_eq!(earnings.withdrawals,          500_000_000_000_000_000i128, "withdrawals should be in native 18-decimal units");
     assert_eq!(earnings.refunds,              100_000_000_000_000_000i128, "refunds should be in native 18-decimal units");
 }
+
+// -- KYC tests ----------------------------------------------------------------
+
+/// Calling `attach_merchant_kyc` twice on the same merchant returns
+/// `Error::KycAlreadyAttached` on the second call.
+#[test]
+fn test_attach_merchant_kyc_rejects_double_attach() {
+    let (env, client, _token, admin) = setup_test_env();
+    let merchant = Address::generate(&env);
+
+    let hash = soroban_sdk::Bytes::from_slice(&env, &[0xde, 0xad, 0xbe, 0xef]);
+
+    // First attach — must succeed.
+    client.attach_merchant_kyc(&admin, &merchant, &hash);
+
+    // Second attach with the same merchant — must fail.
+    let result = client.try_attach_merchant_kyc(&admin, &merchant, &hash);
+    assert_eq!(
+        result,
+        Err(Ok(Error::KycAlreadyAttached)),
+        "second attach_merchant_kyc call must return KycAlreadyAttached"
+    );
+}
+
+/// After attaching and then revoking KYC, `withdraw_merchant_funds` must
+/// return `Error::Forbidden`.
+#[test]
+fn test_revoked_kyc_blocks_withdrawal() {
+    let (env, client, token, admin) = setup_test_env();
+    let merchant = Address::generate(&env);
+    let contract_id = client.address.clone();
+
+    // Give the merchant a non-zero balance so the withdrawal path is reached.
+    seed_merchant_balance(&env, &contract_id, &merchant, &token, 5_000_000i128);
+    soroban_sdk::token::StellarAssetClient::new(&env, &token)
+        .mint(&contract_id, &5_000_000i128);
+
+    // The merchant also needs an initialized config so get_merchant_config
+    // doesn't return NotFound before the KYC guard fires.
+    client.initialize_merchant_config(
+        &merchant,
+        &merchant,
+        &0i32,
+        &1i32,  // OP_CHARGE
+        &None::<Address>,
+        &soroban_sdk::String::from_str(&env, ""),
+    );
+
+    let hash = soroban_sdk::Bytes::from_slice(&env, &[0xca, 0xfe, 0xba, 0xbe]);
+
+    // Attach KYC — merchant is now compliant.
+    client.attach_merchant_kyc(&admin, &merchant, &hash);
+
+    // Revoke KYC — compliance is now withdrawn.
+    client.revoke_merchant_kyc(&admin, &merchant);
+
+    // Withdrawal must be blocked with Forbidden.
+    let result = client.try_withdraw_merchant_funds(&merchant, &1_000_000i128);
+    assert_eq!(
+        result,
+        Err(Ok(Error::Forbidden)),
+        "withdraw_merchant_funds must return Forbidden after KYC revocation"
+    );
+}
