@@ -1168,13 +1168,25 @@ impl SubscriptionVault {
         let current_config = crate::oracle::get_oracle_config(&env);
         if let Some(new_oracle) = oracle.as_ref() {
             if current_config.oracle.as_ref() != Some(new_oracle) {
+                // A direct admin call cannot change the oracle address — it must
+                // go through a governance proposal.  Translate the generic
+                // "no matching proposal" lookup failure into the more precise
+                // `GovernanceRequired` so callers get a clear policy signal
+                // rather than an implementation-level lookup error.
                 let proposal_id = admin::require_multisig_approval(
                     &env,
                     crate::types::ProposalKind::SetOracleConfig,
                     new_oracle,
                     None,
                     0,
-                )?;
+                )
+                .map_err(|e| {
+                    if e == Error::MultiSigProposalNotFound {
+                        Error::GovernanceRequired
+                    } else {
+                        e
+                    }
+                })?;
                 admin::consume_multisig_proposal(&env, proposal_id)?;
             }
         }
