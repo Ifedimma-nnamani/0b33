@@ -186,6 +186,88 @@ pub fn require_active_merchant_kyc(env: &Env, merchant: &Address) -> Result<(), 
     }
 }
 
+/// Attach a KYC attestation record to a merchant. Admin only.
+///
+/// Stores a [`MerchantKyc`] record with `status = true` under
+/// `DataKey::Kyc(KycKey::MerchantStatus(merchant))`.
+///
+/// # Errors
+/// - [`Error::Unauthorized`] if `admin` is not the stored admin.
+/// - [`Error::KycAlreadyAttached`] if an active KYC record already exists for
+///   this merchant. Revoke the existing record before re-attaching.
+pub fn attach_merchant_kyc(
+    env: &Env,
+    admin: Address,
+    merchant: Address,
+    attestation_hash: soroban_sdk::Bytes,
+) -> Result<(), Error> {
+    crate::admin::require_admin_auth(env, &admin)?;
+
+    let key = DataKey::Kyc(KycKey::MerchantStatus(merchant.clone()));
+    if let Some(existing) = env.storage().instance().get::<_, MerchantKyc>(&key) {
+        if existing.status {
+            return Err(Error::KycAlreadyAttached);
+        }
+    }
+
+    let kyc = MerchantKyc {
+        attestation_hash,
+        issued_at: env.ledger().timestamp(),
+        status: true,
+    };
+    env.storage().instance().set(&key, &kyc);
+
+    Ok(())
+}
+
+/// Revoke a merchant's KYC attestation. Admin only.
+///
+/// Sets `status = false` on the existing [`MerchantKyc`] record for `merchant`.
+/// After revocation the merchant's KYC is considered inactive: the charge-time
+/// guard (`require_active_merchant_kyc`) will reject new charges when
+/// `KycRequired` is enabled, and the withdrawal guard
+/// (`require_kyc_not_revoked`) will unconditionally block withdrawals.
+///
+/// # Errors
+/// - [`Error::Unauthorized`] if `admin` is not the stored admin.
+/// - [`Error::NotFound`] if no KYC record exists for this merchant.
+pub fn revoke_merchant_kyc(
+    env: &Env,
+    admin: Address,
+    merchant: Address,
+) -> Result<(), Error> {
+    crate::admin::require_admin_auth(env, &admin)?;
+
+    let key = DataKey::Kyc(KycKey::MerchantStatus(merchant.clone()));
+    let mut kyc = env
+        .storage()
+        .instance()
+        .get::<_, MerchantKyc>(&key)
+        .ok_or(Error::NotFound)?;
+
+    kyc.status = false;
+    env.storage().instance().set(&key, &kyc);
+
+    Ok(())
+}
+
+/// Rejects a withdrawal from a merchant whose KYC has been explicitly revoked.
+///
+/// Unlike `require_active_merchant_kyc` (which only fires when the global
+/// `KycRequired` flag is set), this check is **unconditional**: if a KYC
+/// record is present and `status == false`, the merchant is blocked from
+/// withdrawing regardless of the global flag.  A missing record (merchant
+/// never submitted KYC) is not treated as revocation and passes through.
+pub fn require_kyc_not_revoked(env: &Env, merchant: &Address) -> Result<(), Error> {
+    let key = DataKey::Kyc(KycKey::MerchantStatus(merchant.clone()));
+    if let Some(kyc) = env.storage().instance().get::<_, MerchantKyc>(&key) {
+        if !kyc.status {
+            return Err(Error::Forbidden);
+        }
+    }
+    Ok(())
+}
+
 pub fn pause_merchant(env: &Env, merchant: Address) -> Result<(), Error> {
     merchant.require_auth();
 
@@ -1058,6 +1140,48 @@ pub fn set_merchant_balance(env: &Env, merchant: &Address, token: &Address, bala
     env.storage().instance().set(&key, balance);
 }
 
+/// Returns the configured balance ceiling for `(merchant, token)`, if any.
+///
+/// A ceiling of `0` (or an absent entry) means no ceiling is enforced.
+pub fn get_merchant_balance_ceiling(
+    env: &Env,
+    merchant: &Address,
+    token: &Address,
+) -> Option<i128> {
+    let key = DataKey::MerchantBalanceCeiling(merchant.clone(), token.clone());
+    env.storage().instance().get(&key)
+}
+
+/// Set (or clear, with `None`) the balance ceiling for `(merchant, token)`.
+/// Admin-only.
+///
+/// Lowering the ceiling below a merchant's existing balance is permitted: the
+/// existing balance is preserved and future charges stop accumulating once the
+/// balance is at or above the ceiling.
+pub fn set_merchant_balance_ceiling(
+    env: &Env,
+    admin: Address,
+    merchant: Address,
+    token: Address,
+    ceiling: Option<i128>,
+) -> Result<(), Error> {
+    crate::admin::require_admin_auth(env, &admin)?;
+
+    if let Some(c) = ceiling {
+        if c < 0 {
+            return Err(Error::InvalidAmount);
+        }
+    }
+
+    let key = DataKey::MerchantBalanceCeiling(merchant.clone(), token.clone());
+    match ceiling {
+        Some(c) => env.storage().instance().set(&key, &c),
+        None => env.storage().instance().remove(&key),
+    }
+
+    Ok(())
+}
+
 /// Credit merchant balance (used when subscription charges process).
 #[allow(dead_code)]
 pub fn credit_merchant_balance(
@@ -1083,6 +1207,17 @@ pub fn credit_merchant_balance_for_token(
 
     // ── EFFECTS: balance update
     let current = get_merchant_balance_by_token(env, merchant, token_addr);
+
+    // Enforce the merchant balance ceiling. If the ceiling has been lowered
+    // below the merchant's existing balance, further accumulation is blocked
+    // (no-op) while the existing balance is left intact. A zero ceiling means
+    // "no ceiling configured".
+    if let Some(ceiling) = get_merchant_balance_ceiling(env, merchant, token_addr) {
+        if ceiling > 0 && current >= ceiling {
+            return Ok(());
+        }
+    }
+
     let new_balance = safe_add_merchant_balance(current, amount)?;
     set_merchant_balance(env, merchant, token_addr, &new_balance);
 

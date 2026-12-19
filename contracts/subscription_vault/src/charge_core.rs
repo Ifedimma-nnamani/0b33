@@ -233,7 +233,7 @@ pub fn charge_one(
     now: u64,
     idempotency_key: Option<soroban_sdk::BytesN<32>>,
     admin_config: Option<&crate::admin::CachedAdminConfig>,
-    mut merchant_cache: Option<&mut soroban_sdk::Map<Address, (bool, bool)>>,
+    merchant_cache: Option<&mut soroban_sdk::Map<Address, (bool, bool)>>,
     emergency_stop_active: bool,
 ) -> Result<ChargeExecutionResult, Error> {
     // ── CRITICAL: Atomic emergency stop check ────────────────────────────────
@@ -251,8 +251,47 @@ pub fn charge_one(
         ));
     }
 
-    let mut sub = get_subscription(env, subscription_id)
+    let sub = get_subscription(env, subscription_id)
         .map_err(|e| charge_fail(env, subscription_id, e, 0, now))?;
+
+    charge_one_with_subscription(
+        env,
+        subscription_id,
+        sub,
+        now,
+        idempotency_key,
+        admin_config,
+        merchant_cache,
+        emergency_stop_active,
+    )
+}
+
+/// Same as [`charge_one`], but accepts an already-loaded `Subscription` so
+/// batch callers do not re-read the subscription from storage.
+pub fn charge_one_with_subscription(
+    env: &Env,
+    subscription_id: u32,
+    mut sub: crate::types::Subscription,
+    now: u64,
+    idempotency_key: Option<soroban_sdk::BytesN<32>>,
+    admin_config: Option<&crate::admin::CachedAdminConfig>,
+    mut merchant_cache: Option<&mut soroban_sdk::Map<Address, (bool, bool)>>,
+    emergency_stop_active: bool,
+) -> Result<ChargeExecutionResult, Error> {
+    // ── CRITICAL: Atomic emergency stop check ────────────────────────────────
+    // Re-check emergency stop on every iteration to prevent in-flight batch_charge
+    // from completing when emergency_stop is triggered mid-execution.
+    // This fixes the race condition where the flag is only checked at entry-point.
+    // The flag is cached once per batch call to avoid redundant storage reads.
+    if emergency_stop_active {
+        return Err(charge_fail(
+            env,
+            subscription_id,
+            crate::types::Error::EmergencyStopActive,
+            0,
+            now,
+        ));
+    }
 
     crate::merchant::require_active_merchant_kyc(env, &sub.merchant)
         .map_err(|e| charge_fail(env, subscription_id, e, 0, now))?;
@@ -338,16 +377,30 @@ pub fn charge_one(
 
     crate::blocklist::require_not_blocklisted(env, &sub.subscriber)
         .map_err(|e| charge_fail(env, subscription_id, e, 0, now))?;
-    crate::blocklist::require_not_blocklisted(env, &sub.merchant)
-        .map_err(|e| charge_fail(env, subscription_id, e, 0, now))?;
+    if crate::blocklist::is_blocklisted(env, &sub.merchant) {
+        return Err(charge_fail(
+            env,
+            subscription_id,
+            Error::MerchantBlocked,
+            0,
+            now,
+        ));
+    }
 
     if let Some(split_payees) = crate::subscription::get_split_payees(env, subscription_id) {
         for entry in split_payees.entries.iter() {
             let (payee, _) = entry;
             crate::merchant::require_active_merchant_kyc(env, &payee)
                 .map_err(|e| charge_fail(env, subscription_id, e, 0, now))?;
-            crate::blocklist::require_not_blocklisted(env, &payee)
-                .map_err(|e| charge_fail(env, subscription_id, e, 0, now))?;
+            if crate::blocklist::is_blocklisted(env, &payee) {
+                return Err(charge_fail(
+                    env,
+                    subscription_id,
+                    Error::MerchantBlocked,
+                    0,
+                    now,
+                ));
+            }
             if crate::merchant::get_merchant_paused(env, payee.clone()) {
                 return Err(charge_fail(
                     env,
@@ -372,20 +425,7 @@ pub fn charge_one(
 
     // Expiration guard
     if sub.is_expired(now, env.ledger().sequence()) {
-        if sub.status != SubscriptionStatus::Expired {
-            transition_to(&mut sub.status, SubscriptionStatus::Expired)?;
-            write_subscription(env, subscription_id, &sub);
-            env.events().publish(
-                (Symbol::new(env, "subscription_expired"), subscription_id),
-                crate::types::SubscriptionExpiredEvent {
-                    subscription_id,
-                    timestamp: now,
-                    batch_nonce: crate::admin::current_batch_nonce(env),
-                    schema_version: crate::types::SUBSCRIPTION_EXPIRED_EVENT_SCHEMA_VERSION,
-                    contract_id: env.current_contract_address(),
-                },
-            );
-        }
+        emit_subscription_expired_once(env, subscription_id, &mut sub, now)?;
         return Err(charge_fail(
             env,
             subscription_id,
@@ -1068,11 +1108,10 @@ pub fn charge_one(
                 env.storage().instance().set(&counter_key, &failures);
 
                 if failures >= threshold {
-                    // Re-load subscription to apply the Paused transition cleanly.
-                    let mut sub2 = crate::queries::get_subscription(env, subscription_id).unwrap();
-                    if sub2.status == SubscriptionStatus::InsufficientBalance {
-                        if transition_to(&mut sub2.status, SubscriptionStatus::Paused).is_ok() {
-                            crate::subscription::write_subscription(env, subscription_id, &sub2);
+                    // Reuse the in-memory subscription rather than re-reading storage.
+                    if sub.status == SubscriptionStatus::InsufficientBalance {
+                        if transition_to(&mut sub.status, SubscriptionStatus::Paused).is_ok() {
+                            crate::subscription::write_subscription(env, subscription_id, &sub);
                             env.storage().instance().remove(&counter_key);
                             env.events().publish(
                                 (Symbol::new(env, "sub_auto_paused"), subscription_id),
@@ -1094,6 +1133,32 @@ pub fn charge_one(
             Ok(ChargeExecutionResult::InsufficientBalance)
         }
     }
+}
+
+/// Transitions an expired subscription to `Expired` and emits the
+/// `SubscriptionExpired` event exactly once (the first time the expired
+/// subscription is touched). Subsequent calls are no-ops.
+fn emit_subscription_expired_once(
+    env: &Env,
+    subscription_id: u32,
+    sub: &mut crate::types::Subscription,
+    now: u64,
+) -> Result<(), Error> {
+    if sub.status != SubscriptionStatus::Expired {
+        transition_to(&mut sub.status, SubscriptionStatus::Expired)?;
+        write_subscription(env, subscription_id, sub);
+        env.events().publish(
+            (Symbol::new(env, "subscription_expired"), subscription_id),
+            crate::types::SubscriptionExpiredEvent {
+                subscription_id,
+                timestamp: now,
+                batch_nonce: crate::admin::current_batch_nonce(env),
+                schema_version: crate::types::SUBSCRIPTION_EXPIRED_EVENT_SCHEMA_VERSION,
+                contract_id: env.current_contract_address(),
+            },
+        );
+    }
+    Ok(())
 }
 
 /// Debit a metered `usage_amount` from a subscription's prepaid balance.
@@ -1189,20 +1254,7 @@ pub fn charge_usage_one(
 
     // Expiration guard
     if sub.is_expired(now, env.ledger().sequence()) {
-        if sub.status != SubscriptionStatus::Expired {
-            transition_to(&mut sub.status, SubscriptionStatus::Expired)?;
-            write_subscription(env, subscription_id, &sub);
-            env.events().publish(
-                (Symbol::new(env, "subscription_expired"), subscription_id),
-                crate::types::SubscriptionExpiredEvent {
-                    subscription_id,
-                    timestamp: now,
-                    batch_nonce: crate::admin::current_batch_nonce(env),
-                    schema_version: crate::types::SUBSCRIPTION_EXPIRED_EVENT_SCHEMA_VERSION,
-                    contract_id: env.current_contract_address(),
-                },
-            );
-        }
+        emit_subscription_expired_once(env, subscription_id, &mut sub, now)?;
         return Err(charge_fail(
             env,
             subscription_id,
