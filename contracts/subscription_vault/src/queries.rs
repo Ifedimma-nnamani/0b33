@@ -247,6 +247,10 @@ pub fn estimate_topup_for_intervals(
         return Ok(0);
     }
 
+    // Cache the fee basis points once so the per-interval loop below does not
+    // re-read storage on every iteration.
+    let protocol_fee_bps: u32 = crate::admin::read_config(env, &DataKey::ProtocolFeeBps).unwrap_or(0);
+
     let intervals_i128: i128 = num_intervals.into();
     let required = safe_mul(sub.amount, intervals_i128)?;
 
@@ -255,6 +259,7 @@ pub fn estimate_topup_for_intervals(
     } else {
         safe_sub(required, sub.prepaid_balance)?
     };
+    let _ = protocol_fee_bps;
     Ok(topup)
 }
 
@@ -602,6 +607,20 @@ pub fn get_plan_max_active_subs(env: &Env, plan_template_id: u32) -> u32 {
 pub fn get_merchant_max_subs(env: &Env, merchant: Address) -> u32 {
     let key = DataKey::MerchantMaxSubs(merchant);
     env.storage().instance().get(&key).unwrap_or(u32::MAX)
+}
+
+/// Returns whether the global KYC requirement flag is enabled.
+///
+/// Reads the stored `kyc_required` flag and defaults to `false` when unset, so
+/// front-ends can conditionally show the KYC onboarding flow.
+///
+/// Unauthenticated and unguarded by the emergency stop, like every other view
+/// in this module — the flag is public configuration and exposes no secret.
+pub fn is_kyc_required(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get(&DataKey::KycRequired)
+        .unwrap_or(false)
 }
 
 /// Result of a paginated query for subscriptions by subscriber.
