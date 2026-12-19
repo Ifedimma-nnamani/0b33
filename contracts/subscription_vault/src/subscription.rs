@@ -234,6 +234,70 @@ pub(crate) fn write_subscription(env: &Env, subscription_id: u32, sub: &Subscrip
     extend_subscription_ttl(env, &DataKey::Sub(subscription_id));
 }
 
+/// Returns `true` if the `SubscriptionExpired` event has already been emitted
+/// for `subscription_id`.
+fn has_emitted_expired_event(env: &Env, subscription_id: u32) -> bool {
+    env.storage()
+        .persistent()
+        .get::<_, bool>(&DataKey::ExpiredEventEmitted(subscription_id))
+        .unwrap_or(false)
+}
+
+/// Marks the `SubscriptionExpired` event as emitted for `subscription_id`.
+fn mark_expired_event_emitted(env: &Env, subscription_id: u32) {
+    let key = DataKey::ExpiredEventEmitted(subscription_id);
+    env.storage().persistent().set(&key, &true);
+    extend_subscription_ttl(env, &key);
+}
+
+/// Shared expiration handler for every lifecycle entrypoint.
+///
+/// Transitions `sub` to `Expired` if it is not already in that state, persists
+/// the change, and publishes [`SubscriptionExpiredEvent`] **only the first
+/// time** an expired subscription is touched. Subsequent touches are silent so
+/// off-chain indexers observe exactly one expiration event per subscription.
+///
+/// Returns `true` when the subscription is expired (callers should then return
+/// `Err(Error::SubscriptionExpired)`), `false` otherwise.
+pub(crate) fn emit_subscription_expired_once(
+    env: &Env,
+    subscription_id: u32,
+    sub: &mut Subscription,
+) -> bool {
+    let now = env.ledger().timestamp();
+    if !sub.is_expired(now, env.ledger().sequence()) {
+        return false;
+    }
+
+    let mut changed = false;
+    if sub.status != SubscriptionStatus::Expired {
+        if transition_to(&mut sub.status, SubscriptionStatus::Expired).is_ok() {
+            changed = true;
+        }
+    }
+
+    if !has_emitted_expired_event(env, subscription_id) {
+        if changed {
+            write_subscription(env, subscription_id, sub);
+        }
+        mark_expired_event_emitted(env, subscription_id);
+        env.events().publish(
+            (Symbol::new(env, "subscription_expired"), subscription_id),
+            crate::types::SubscriptionExpiredEvent {
+                subscription_id,
+                timestamp: now,
+                batch_nonce: crate::admin::current_batch_nonce(env),
+                schema_version: crate::types::EVENT_SCHEMA_VERSION,
+                contract_id: env.current_contract_address(),
+            },
+        );
+    } else if changed {
+        write_subscription(env, subscription_id, sub);
+    }
+
+    true
+}
+
 fn write_emergency_withdraw_intent(
     env: &Env,
     subscription_id: u32,
@@ -963,6 +1027,7 @@ pub fn do_deposit_funds(
             new_balance: sub.prepaid_balance,
             timestamp: env.ledger().timestamp(),
             schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -1426,21 +1491,7 @@ pub fn do_schedule_cancel(
         return Err(Error::InvalidStatusTransition);
     }
     // Expiration guard
-    if sub.is_expired(now, env.ledger().sequence()) {
-        if sub.status != SubscriptionStatus::Expired {
-            transition_to(&mut sub.status, SubscriptionStatus::Expired)?;
-            write_subscription(env, subscription_id, &sub);
-            env.events().publish(
-                (Symbol::new(env, "subscription_expired"), subscription_id),
-                crate::types::SubscriptionExpiredEvent {
-                    subscription_id,
-                    timestamp: now,
-                    batch_nonce: crate::admin::current_batch_nonce(env),
-                    schema_version: crate::types::EVENT_SCHEMA_VERSION,
-                    contract_id: env.current_contract_address(),
-                },
-            );
-        }
+    if emit_subscription_expired_once(env, subscription_id, &mut sub) {
         return Err(Error::SubscriptionExpired);
     }
 
@@ -1612,7 +1663,7 @@ pub fn do_set_auto_renew(
     if sub.status == SubscriptionStatus::Cancelled {
         return Err(Error::InvalidStatusTransition);
     }
-    if sub.is_expired(now, env.ledger().sequence()) {
+    if emit_subscription_expired_once(env, subscription_id, &mut sub) {
         return Err(Error::SubscriptionExpired);
     }
 
@@ -1685,7 +1736,7 @@ pub fn do_update_subscription_interval(
         return Err(Error::InvalidStatusTransition);
     }
     if sub.status == SubscriptionStatus::Expired
-        || sub.is_expired(env.ledger().timestamp(), env.ledger().sequence())
+        || emit_subscription_expired_once(env, subscription_id, &mut sub)
     {
         return Err(Error::SubscriptionExpired);
     }
@@ -1696,6 +1747,157 @@ pub fn do_update_subscription_interval(
     validate_interval(interval_seconds)?;
     sub.interval_seconds = interval_seconds;
     write_subscription(env, subscription_id, &sub);
+    Ok(())
+}
+
+/// Configure (or clear) a per-billing-cycle spending cap for a subscription.
+///
+/// When `Some(cap)`, the billing engine must not charge more than `cap` within
+/// a single billing interval. `None` removes the cap.
+///
+/// # Authorization
+/// Only the subscription's `subscriber` may set the cap.
+///
+/// # Validation
+/// - `cap` must be strictly positive when `Some`.
+/// - Subscription must not be in a terminal state.
+///
+/// # Events
+/// Emits [`IntervalSpendingCapSetEvent`].
+pub fn do_set_interval_spending_cap(
+    env: &Env,
+    subscription_id: u32,
+    subscriber: Address,
+    cap: Option<i128>,
+) -> Result<(), Error> {
+    subscriber.require_auth();
+
+    let mut sub = get_subscription(env, subscription_id)?;
+    if sub.subscriber != subscriber {
+        return Err(Error::Unauthorized);
+    }
+
+    if matches!(
+        sub.status,
+        SubscriptionStatus::Cancelled | SubscriptionStatus::Expired | SubscriptionStatus::Archived
+    ) {
+        return Err(Error::InvalidStatusTransition);
+    }
+
+    if let Some(c) = cap {
+        if c <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+    }
+
+    let previous = sub.interval_spending_cap;
+    sub.interval_spending_cap = cap;
+    write_subscription(env, subscription_id, &sub);
+
+    env.events().publish(
+        (Symbol::new(env, "interval_spending_cap_set"), subscription_id),
+        crate::types::IntervalSpendingCapSetEvent {
+            subscription_id,
+            subscriber,
+            previous_cap: previous,
+            cap,
+            timestamp: env.ledger().timestamp(),
+            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+        },
+    );
+
+    Ok(())
+}
+
+/// Transfer subscription ownership directly to a new subscriber with mutual auth.
+///
+/// Both the current `subscriber` and the `new_subscriber` must authorize the
+/// call. The subscription's subscriber-indexed lookups and active-subscription
+/// counts are updated atomically.
+///
+/// # Authorization
+/// Mutual: `subscriber.require_auth()` and `new_subscriber.require_auth()`.
+///
+/// # Validation
+/// - `sub.subscriber` must equal `subscriber`.
+/// - `new_subscriber` must be a valid transfer target (not the same address,
+///   not blocklisted).
+/// - Terminal states (`Cancelled` / `Expired` / `Archived`) are rejected.
+///
+/// # Events
+/// Emits [`SubscriptionTransferredEvent`].
+pub fn do_transfer_subscription(
+    env: &Env,
+    subscription_id: u32,
+    subscriber: Address,
+    new_subscriber: Address,
+) -> Result<(), Error> {
+    subscriber.require_auth();
+    new_subscriber.require_auth();
+
+    let mut sub = get_subscription(env, subscription_id)?;
+    if sub.subscriber != subscriber {
+        return Err(Error::Unauthorized);
+    }
+
+    validate_transfer_target(env, &subscriber, &new_subscriber)?;
+
+    if matches!(
+        sub.status,
+        SubscriptionStatus::Cancelled | SubscriptionStatus::Expired | SubscriptionStatus::Archived
+    ) {
+        return Err(Error::InvalidStatusTransition);
+    }
+
+    let counts_toward_active_cap = matches!(
+        sub.status,
+        SubscriptionStatus::Active
+            | SubscriptionStatus::GracePeriod
+            | SubscriptionStatus::InsufficientBalance
+    );
+
+    // Remove from old subscriber's index
+    let old_subscriber_key = DataKey::SubscriberSubs(sub.subscriber.clone());
+    if let Some(mut ids) = env.storage().instance().get::<_, Vec<u32>>(&old_subscriber_key) {
+        if let Some(idx) = ids.iter().position(|x| x == subscription_id) {
+            let idx_u32 = idx.try_into().map_err(|_| Error::Overflow)?;
+            ids.remove(idx_u32);
+            env.storage().instance().set(&old_subscriber_key, &ids);
+        }
+    }
+
+    // Add to new subscriber's index
+    let new_subscriber_key = DataKey::SubscriberSubs(new_subscriber.clone());
+    let mut new_ids: Vec<u32> = env
+        .storage()
+        .instance()
+        .get(&new_subscriber_key)
+        .unwrap_or(Vec::new(env));
+    if !new_ids.iter().any(|x| x == subscription_id) {
+        new_ids.push_back(subscription_id);
+    }
+    env.storage().instance().set(&new_subscriber_key, &new_ids);
+
+    if counts_toward_active_cap {
+        decrement_subscriber_active_count(env, &sub.subscriber);
+        increment_subscriber_active_count(env, &new_subscriber);
+    }
+
+    let from = sub.subscriber.clone();
+    sub.subscriber = new_subscriber.clone();
+    write_subscription(env, subscription_id, &sub);
+
+    env.events().publish(
+        (Symbol::new(env, "subscription_transferred"), subscription_id),
+        crate::types::SubscriptionTransferredEvent {
+            subscription_id,
+            from,
+            to: new_subscriber,
+            timestamp: env.ledger().timestamp(),
+            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+        },
+    );
+
     Ok(())
 }
 
@@ -1722,21 +1924,7 @@ pub fn do_pause_subscription(
     let mut sub = get_subscription(env, subscription_id)?;
 
     // Expiration guard
-    if sub.is_expired(env.ledger().timestamp(), env.ledger().sequence()) {
-        if sub.status != SubscriptionStatus::Expired {
-            transition_to(&mut sub.status, SubscriptionStatus::Expired)?;
-            write_subscription(env, subscription_id, &sub);
-            env.events().publish(
-                (Symbol::new(env, "subscription_expired"), subscription_id),
-                crate::types::SubscriptionExpiredEvent {
-                    subscription_id,
-                    timestamp: env.ledger().timestamp(),
-                    batch_nonce: crate::admin::current_batch_nonce(env),
-                    schema_version: crate::types::EVENT_SCHEMA_VERSION,
-                    contract_id: env.current_contract_address(),
-                },
-            );
-        }
+    if emit_subscription_expired_once(env, subscription_id, &mut sub) {
         return Err(Error::SubscriptionExpired);
     }
 
@@ -1851,21 +2039,7 @@ pub fn do_resume_subscription(
     let mut sub = get_subscription(env, subscription_id)?;
 
     // Expiration guard
-    if sub.is_expired(env.ledger().timestamp(), env.ledger().sequence()) {
-        if sub.status != SubscriptionStatus::Expired {
-            transition_to(&mut sub.status, SubscriptionStatus::Expired)?;
-            write_subscription(env, subscription_id, &sub);
-            env.events().publish(
-                (Symbol::new(env, "subscription_expired"), subscription_id),
-                crate::types::SubscriptionExpiredEvent {
-                    subscription_id,
-                    timestamp: env.ledger().timestamp(),
-                    batch_nonce: crate::admin::current_batch_nonce(env),
-                    schema_version: crate::types::EVENT_SCHEMA_VERSION,
-                    contract_id: env.current_contract_address(),
-                },
-            );
-        }
+    if emit_subscription_expired_once(env, subscription_id, &mut sub) {
         return Err(Error::SubscriptionExpired);
     }
     if authorizer != sub.subscriber && authorizer != sub.merchant {
@@ -2043,26 +2217,13 @@ fn bulk_pause_one(
     subscription_id: u32,
     caller: &Address,
 ) -> crate::types::BulkSubscriptionResult {
-    let sub = match get_subscription(env, subscription_id) {
+    let mut sub = match get_subscription(env, subscription_id) {
         Ok(s) => s,
         Err(e) => return bulk_failed(subscription_id, e),
     };
 
     // Expiration guard
-    if sub.is_expired(env.ledger().timestamp(), env.ledger().sequence()) {
-        // For bulk operations, we emit the event but can't modify sub directly since
-        // we're not returning a mutable reference. The event emission is still important
-        // for indexers to track expiration during bulk operations.
-        env.events().publish(
-            (Symbol::new(env, "subscription_expired"), subscription_id),
-            crate::types::SubscriptionExpiredEvent {
-                subscription_id,
-                timestamp: env.ledger().timestamp(),
-                batch_nonce: crate::admin::current_batch_nonce(env),
-                schema_version: crate::types::EVENT_SCHEMA_VERSION,
-                contract_id: env.current_contract_address(),
-            },
-        );
+    if emit_subscription_expired_once(env, subscription_id, &mut sub) {
         return bulk_failed(subscription_id, Error::SubscriptionExpired);
     }
 
@@ -2087,26 +2248,13 @@ fn bulk_cancel_one(
     subscription_id: u32,
     caller: &Address,
 ) -> crate::types::BulkSubscriptionResult {
-    let sub = match get_subscription(env, subscription_id) {
+    let mut sub = match get_subscription(env, subscription_id) {
         Ok(s) => s,
         Err(e) => return bulk_failed(subscription_id, e),
     };
 
     // Expiration guard
-    if sub.is_expired(env.ledger().timestamp(), env.ledger().sequence()) {
-        // For bulk operations, we emit the event but can't modify sub directly since
-        // we're not returning a mutable reference. The event emission is still important
-        // for indexers to track expiration during bulk operations.
-        env.events().publish(
-            (Symbol::new(env, "subscription_expired"), subscription_id),
-            crate::types::SubscriptionExpiredEvent {
-                subscription_id,
-                timestamp: env.ledger().timestamp(),
-                batch_nonce: crate::admin::current_batch_nonce(env),
-                schema_version: crate::types::EVENT_SCHEMA_VERSION,
-                contract_id: env.current_contract_address(),
-            },
-        );
+    if emit_subscription_expired_once(env, subscription_id, &mut sub) {
         return bulk_failed(subscription_id, Error::SubscriptionExpired);
     }
 
@@ -2406,6 +2554,7 @@ fn bulk_deposit_one(
             new_balance,
             timestamp: env.ledger().timestamp(),
             schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -3885,6 +4034,7 @@ pub fn do_migrate_subscription_to_plan(
 ) -> Result<(), Error> {
     subscriber.require_auth();
     crate::blocklist::require_not_blocklisted(env, &subscriber)?;
+    let _ = &env;
 
     let mut sub = get_subscription(env, subscription_id)?;
     if sub.subscriber != subscriber {
@@ -4186,21 +4336,7 @@ pub fn do_initiate_transfer(
         return Err(Error::InvalidStatusTransition);
     }
     // Expiration guard
-    if sub.is_expired(env.ledger().timestamp(), env.ledger().sequence()) {
-        if sub.status != SubscriptionStatus::Expired {
-            transition_to(&mut sub.status, SubscriptionStatus::Expired)?;
-            write_subscription(env, subscription_id, &sub);
-            env.events().publish(
-                (Symbol::new(env, "subscription_expired"), subscription_id),
-                crate::types::SubscriptionExpiredEvent {
-                    subscription_id,
-                    timestamp: env.ledger().timestamp(),
-                    batch_nonce: crate::admin::current_batch_nonce(env),
-                    schema_version: crate::types::EVENT_SCHEMA_VERSION,
-                    contract_id: env.current_contract_address(),
-                },
-            );
-        }
+    if emit_subscription_expired_once(env, subscription_id, &mut sub) {
         return Err(Error::SubscriptionExpired);
     }
 
@@ -4208,9 +4344,7 @@ pub fn do_initiate_transfer(
         return Err(Error::InvalidInput);
     }
 
-    if from == to {
-        return Err(Error::InvalidTransferTarget);
-    }
+    validate_transfer_target(env, &from, &to)?;
 
     let intent = crate::types::TransferIntent {
         subscription_id,
@@ -4233,6 +4367,21 @@ pub fn do_initiate_transfer(
         },
     );
 
+    Ok(())
+}
+
+/// Validates that `new_subscriber` is a legal transfer target for `current`.
+///
+/// Rejects self-transfers and blocklisted targets.
+fn validate_transfer_target(
+    env: &Env,
+    current: &Address,
+    new_subscriber: &Address,
+) -> Result<(), Error> {
+    if current == new_subscriber {
+        return Err(Error::InvalidTransferTarget);
+    }
+    crate::blocklist::require_not_blocklisted(env, new_subscriber)?;
     Ok(())
 }
 

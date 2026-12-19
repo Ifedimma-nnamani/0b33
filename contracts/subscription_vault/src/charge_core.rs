@@ -50,7 +50,7 @@
 
 use crate::oracle_adapter::{dispatch_price, PRICE_SCALE};
 use crate::queries::get_subscription;
-use crate::safe_math::{safe_add, safe_mul, safe_sub, safe_sub_balance};
+use crate::safe_math::{safe_add, safe_add_balance, safe_mul, safe_sub, safe_sub_balance};
 use crate::state_machine::transition_to;
 use crate::statements::append_statement;
 use crate::subscription::{next_charge_time, write_subscription};
@@ -233,7 +233,7 @@ pub fn charge_one(
     now: u64,
     idempotency_key: Option<soroban_sdk::BytesN<32>>,
     admin_config: Option<&crate::admin::CachedAdminConfig>,
-    mut merchant_cache: Option<&mut soroban_sdk::Map<Address, (bool, bool)>>,
+    merchant_cache: Option<&mut soroban_sdk::Map<Address, (bool, bool)>>,
     emergency_stop_active: bool,
 ) -> Result<ChargeExecutionResult, Error> {
     // ── CRITICAL: Atomic emergency stop check ────────────────────────────────
@@ -251,8 +251,47 @@ pub fn charge_one(
         ));
     }
 
-    let mut sub = get_subscription(env, subscription_id)
+    let sub = get_subscription(env, subscription_id)
         .map_err(|e| charge_fail(env, subscription_id, e, 0, now))?;
+
+    charge_one_with_subscription(
+        env,
+        subscription_id,
+        sub,
+        now,
+        idempotency_key,
+        admin_config,
+        merchant_cache,
+        emergency_stop_active,
+    )
+}
+
+/// Same as [`charge_one`], but accepts an already-loaded `Subscription` so
+/// batch callers do not re-read the subscription from storage.
+pub fn charge_one_with_subscription(
+    env: &Env,
+    subscription_id: u32,
+    mut sub: crate::types::Subscription,
+    now: u64,
+    idempotency_key: Option<soroban_sdk::BytesN<32>>,
+    admin_config: Option<&crate::admin::CachedAdminConfig>,
+    mut merchant_cache: Option<&mut soroban_sdk::Map<Address, (bool, bool)>>,
+    emergency_stop_active: bool,
+) -> Result<ChargeExecutionResult, Error> {
+    // ── CRITICAL: Atomic emergency stop check ────────────────────────────────
+    // Re-check emergency stop on every iteration to prevent in-flight batch_charge
+    // from completing when emergency_stop is triggered mid-execution.
+    // This fixes the race condition where the flag is only checked at entry-point.
+    // The flag is cached once per batch call to avoid redundant storage reads.
+    if emergency_stop_active {
+        return Err(charge_fail(
+            env,
+            subscription_id,
+            crate::types::Error::EmergencyStopActive,
+            0,
+            now,
+        ));
+    }
 
     crate::merchant::require_active_merchant_kyc(env, &sub.merchant)
         .map_err(|e| charge_fail(env, subscription_id, e, 0, now))?;
@@ -338,16 +377,30 @@ pub fn charge_one(
 
     crate::blocklist::require_not_blocklisted(env, &sub.subscriber)
         .map_err(|e| charge_fail(env, subscription_id, e, 0, now))?;
-    crate::blocklist::require_not_blocklisted(env, &sub.merchant)
-        .map_err(|e| charge_fail(env, subscription_id, e, 0, now))?;
+    if crate::blocklist::is_blocklisted(env, &sub.merchant) {
+        return Err(charge_fail(
+            env,
+            subscription_id,
+            Error::MerchantBlocked,
+            0,
+            now,
+        ));
+    }
 
     if let Some(split_payees) = crate::subscription::get_split_payees(env, subscription_id) {
         for entry in split_payees.entries.iter() {
             let (payee, _) = entry;
             crate::merchant::require_active_merchant_kyc(env, &payee)
                 .map_err(|e| charge_fail(env, subscription_id, e, 0, now))?;
-            crate::blocklist::require_not_blocklisted(env, &payee)
-                .map_err(|e| charge_fail(env, subscription_id, e, 0, now))?;
+            if crate::blocklist::is_blocklisted(env, &payee) {
+                return Err(charge_fail(
+                    env,
+                    subscription_id,
+                    Error::MerchantBlocked,
+                    0,
+                    now,
+                ));
+            }
             if crate::merchant::get_merchant_paused(env, payee.clone()) {
                 return Err(charge_fail(
                     env,
@@ -372,20 +425,7 @@ pub fn charge_one(
 
     // Expiration guard
     if sub.is_expired(now, env.ledger().sequence()) {
-        if sub.status != SubscriptionStatus::Expired {
-            transition_to(&mut sub.status, SubscriptionStatus::Expired)?;
-            write_subscription(env, subscription_id, &sub);
-            env.events().publish(
-                (Symbol::new(env, "subscription_expired"), subscription_id),
-                crate::types::SubscriptionExpiredEvent {
-                    subscription_id,
-                    timestamp: now,
-                    batch_nonce: crate::admin::current_batch_nonce(env),
-                    schema_version: crate::types::SUBSCRIPTION_EXPIRED_EVENT_SCHEMA_VERSION,
-                    contract_id: env.current_contract_address(),
-                },
-            );
-        }
+        emit_subscription_expired_once(env, subscription_id, &mut sub, now)?;
         return Err(charge_fail(
             env,
             subscription_id,
@@ -694,6 +734,23 @@ pub fn charge_one(
         }
     }
 
+    // -- Per-interval spending cap pre-check ----------------------------------
+    // Tracks the amount already charged within the current billing interval.
+    // The accumulator resets whenever the billing interval window advances.
+    if let Some(interval_cap) = sub.interval_spending_cap {
+        let interval_charged = current_interval_charged(env, subscription_id, &sub, now);
+        let projected = safe_add(interval_charged, charge_amount)?;
+        if projected > interval_cap {
+            return Err(charge_fail(
+                env,
+                subscription_id,
+                Error::IntervalSpendingCapExceeded,
+                charge_amount,
+                now,
+            ));
+        }
+    }
+
     let storage = env.storage().instance();
 
     match safe_sub_balance(sub.prepaid_balance, charge_amount) {
@@ -707,6 +764,10 @@ pub fn charge_one(
                     crate::admin::get_treasury(env),
                 )
             };
+            // Per-merchant fee override takes precedence over the global
+            // protocol fee (and any cached admin config value).
+            let fee_bps = crate::merchant::get_merchant_fee_override_bps(env, &sub.merchant)
+                .unwrap_or(fee_bps);
             // Determine the protocol fee and merchant credit.
             //
             // Rounding rule: percentage fee is computed with integer division
@@ -835,6 +896,21 @@ pub fn charge_one(
                 .remove(&DataKey::PausedDuration(subscription_id));
 
             sub.lifetime_charged = safe_add(sub.lifetime_charged, charge_amount)?;
+            sub.total_charged = safe_add_balance(sub.total_charged, charge_amount)?;
+
+            // Record the amount charged in the current billing interval for the
+            // per-interval spending cap.
+            if sub.interval_spending_cap.is_some() {
+                let interval_charged = current_interval_charged(env, subscription_id, &sub, now);
+                let updated = safe_add(interval_charged, charge_amount)?;
+                env.storage().instance().set(
+                    &DataKey::IntervalCharged(subscription_id),
+                    &updated,
+                );
+                env.storage()
+                    .instance()
+                    .set(&DataKey::IntervalChargedWindow(subscription_id), &now);
+            }
 
             // Recover from grace period or insufficient balance on successful charge.
             // Clear the grace clock so the next charge window uses fresh timestamps.
@@ -1104,11 +1180,10 @@ pub fn charge_one(
                 env.storage().instance().set(&counter_key, &failures);
 
                 if failures >= threshold {
-                    // Re-load subscription to apply the Paused transition cleanly.
-                    let mut sub2 = crate::queries::get_subscription(env, subscription_id).unwrap();
-                    if sub2.status == SubscriptionStatus::InsufficientBalance {
-                        if transition_to(&mut sub2.status, SubscriptionStatus::Paused).is_ok() {
-                            crate::subscription::write_subscription(env, subscription_id, &sub2);
+                    // Reuse the in-memory subscription rather than re-reading storage.
+                    if sub.status == SubscriptionStatus::InsufficientBalance {
+                        if transition_to(&mut sub.status, SubscriptionStatus::Paused).is_ok() {
+                            crate::subscription::write_subscription(env, subscription_id, &sub);
                             env.storage().instance().remove(&counter_key);
                             env.events().publish(
                                 (Symbol::new(env, "sub_auto_paused"), subscription_id),
@@ -1140,6 +1215,32 @@ pub fn charge_one(
             Ok(ChargeExecutionResult::InsufficientBalance)
         }
     }
+}
+
+/// Transitions an expired subscription to `Expired` and emits the
+/// `SubscriptionExpired` event exactly once (the first time the expired
+/// subscription is touched). Subsequent calls are no-ops.
+fn emit_subscription_expired_once(
+    env: &Env,
+    subscription_id: u32,
+    sub: &mut crate::types::Subscription,
+    now: u64,
+) -> Result<(), Error> {
+    if sub.status != SubscriptionStatus::Expired {
+        transition_to(&mut sub.status, SubscriptionStatus::Expired)?;
+        write_subscription(env, subscription_id, sub);
+        env.events().publish(
+            (Symbol::new(env, "subscription_expired"), subscription_id),
+            crate::types::SubscriptionExpiredEvent {
+                subscription_id,
+                timestamp: now,
+                batch_nonce: crate::admin::current_batch_nonce(env),
+                schema_version: crate::types::SUBSCRIPTION_EXPIRED_EVENT_SCHEMA_VERSION,
+                contract_id: env.current_contract_address(),
+            },
+        );
+    }
+    Ok(())
 }
 
 /// Debit a metered `usage_amount` from a subscription's prepaid balance.
@@ -1235,20 +1336,7 @@ pub fn charge_usage_one(
 
     // Expiration guard
     if sub.is_expired(now, env.ledger().sequence()) {
-        if sub.status != SubscriptionStatus::Expired {
-            transition_to(&mut sub.status, SubscriptionStatus::Expired)?;
-            write_subscription(env, subscription_id, &sub);
-            env.events().publish(
-                (Symbol::new(env, "subscription_expired"), subscription_id),
-                crate::types::SubscriptionExpiredEvent {
-                    subscription_id,
-                    timestamp: now,
-                    batch_nonce: crate::admin::current_batch_nonce(env),
-                    schema_version: crate::types::SUBSCRIPTION_EXPIRED_EVENT_SCHEMA_VERSION,
-                    contract_id: env.current_contract_address(),
-                },
-            );
-        }
+        emit_subscription_expired_once(env, subscription_id, &mut sub, now)?;
         return Err(charge_fail(
             env,
             subscription_id,
@@ -1516,6 +1604,21 @@ pub fn charge_usage_one(
         env.storage().instance().set(&state_key, &state);
     }
 
+    // -- Per-interval spending cap pre-check ----------------------------------
+    if let Some(interval_cap) = sub.interval_spending_cap {
+        let interval_charged = current_interval_charged(env, subscription_id, &sub, now);
+        let projected = safe_add(interval_charged, usage_amount)?;
+        if projected > interval_cap {
+            return Err(charge_fail(
+                env,
+                subscription_id,
+                Error::IntervalSpendingCapExceeded,
+                usage_amount,
+                now,
+            ));
+        }
+    }
+
     // -- Lifetime cap pre-check -----------------------------------------------
     // Over-cap attempts are blocked and cancel the subscription without debiting funds.
     let pending_lifetime = safe_add(sub.lifetime_charged, usage_amount)?;
@@ -1625,6 +1728,22 @@ pub fn charge_usage_one(
             };
 
             sub.lifetime_charged = pending_lifetime;
+            sub.total_charged = safe_add_balance(sub.total_charged, usage_amount)?;
+
+            // Record the amount charged in the current billing interval for the
+            // per-interval spending cap.
+            if sub.interval_spending_cap.is_some() {
+                let interval_charged = current_interval_charged(env, subscription_id, &sub, now);
+                let updated = safe_add(interval_charged, usage_amount)?;
+                env.storage().instance().set(
+                    &DataKey::IntervalCharged(subscription_id),
+                    &updated,
+                );
+                env.storage()
+                    .instance()
+                    .set(&DataKey::IntervalChargedWindow(subscription_id), &now);
+            }
+
             let cap_reached = sub
                 .lifetime_cap
                 .map(|cap| crate::subscription::lifetime_cap_reached(cap, sub.lifetime_charged))
@@ -1922,6 +2041,39 @@ pub fn calculate_prorated_first_charge(
         .checked_add(fractional)
         .ok_or(Error::Overflow)?;
     Ok(prorated.min(amount))
+}
+
+/// Returns the amount already charged within the current billing interval for
+/// `subscription_id`, resetting the accumulator when the interval window has
+/// advanced past the stored window start.
+fn current_interval_charged(
+    env: &Env,
+    subscription_id: u32,
+    sub: &crate::types::Subscription,
+    now: u64,
+) -> i128 {
+    let window_key = DataKey::IntervalChargedWindow(subscription_id);
+    let charged_key = DataKey::IntervalCharged(subscription_id);
+
+    let stored_window: Option<u64> = env.storage().instance().get(&window_key);
+    let stored_charged: i128 = env.storage().instance().get(&charged_key).unwrap_or(0);
+
+    let interval_end = sub
+        .last_payment_timestamp
+        .checked_add(sub.interval_seconds)
+        .unwrap_or(u64::MAX);
+
+    match stored_window {
+        Some(window_start) if now < interval_end && window_start >= sub.last_payment_timestamp => {
+            stored_charged
+        }
+        _ => {
+            // New billing interval (or no tracking yet): reset accumulator.
+            env.storage().instance().set(&charged_key, &0i128);
+            env.storage().instance().set(&window_key, &now);
+            0
+        }
+    }
 }
 
 pub(crate) fn calculate_fee_for_active_seconds(

@@ -25,6 +25,8 @@ pub const SPLIT_CHARGE_EVENT_SCHEMA_VERSION: u32 = 4;
 pub const NONCE_CONSUMED_EVENT_SCHEMA_VERSION: u32 = 4;
 pub const DISCOUNT_APPLIED_EVENT_SCHEMA_VERSION: u32 = 4;
 pub const SUBSCRIPTION_CHARGED_EVENT_SCHEMA_VERSION: u32 = 5;
+/// Schema version for [`BatchChargeCompletedEvent`].
+pub const BATCH_CHARGE_COMPLETED_EVENT_SCHEMA_VERSION: u32 = 1;
 pub const CHARGE_FAILURE_EVENT_SCHEMA_VERSION: u32 = 4;
 pub const SUBSCRIPTION_CHARGE_FAILED_EVENT_SCHEMA_VERSION: u32 = 4;
 pub const SUBSCRIPTION_CANCELLED_EVENT_SCHEMA_VERSION: u32 = 4;
@@ -48,6 +50,8 @@ pub const SUBSCRIBER_WITHDRAWAL_EVENT_SCHEMA_VERSION: u32 = 5;
 pub const DISPUTE_OPENED_EVENT_SCHEMA_VERSION: u32 = 7;
 pub const DISPUTE_RESPONDED_EVENT_SCHEMA_VERSION: u32 = 7;
 pub const DISPUTE_RESOLVED_EVENT_SCHEMA_VERSION: u32 = 7;
+/// Schema version for [`MerchantBlockedEvent`] and [`MerchantUnblockedEvent`].
+pub const MERCHANT_BLOCKLIST_EVENT_SCHEMA_VERSION: u32 = 4;
 
 /// Maximum number of metadata keys per subscription.
 pub const MAX_METADATA_KEYS: u32 = 10;
@@ -180,6 +184,22 @@ pub const MERCHANT_BALANCE_CEILING: i128 = i128::MAX / 4;
 /// unilaterally satisfying any quorum threshold on their own. The cap keeps
 /// every guardian's influence bounded relative to the rest of the guardian set.
 pub const MAX_GUARDIAN_WEIGHT: u32 = 10_000;
+
+/// Minimum number of guardians that must remain in the guardian set (#787).
+///
+/// Removing guardians is rejected when it would leave fewer than this many
+/// guardians, so the quorum can never become permanently unreachable and the
+/// contract cannot be left ungovernable.
+pub const MIN_GUARDIANS: u32 = 3;
+
+/// Hard floor for the governance-settable minimum timelock delay (#786).
+///
+/// The timelock delay can be adjusted via governance, but never below this
+/// floor, so a proposal cannot be executed with effectively no delay.
+pub const MIN_TIMELOCK_DELAY_FLOOR: u64 = 60; // 1 minute
+
+/// Default minimum timelock delay used when no governance override is stored.
+pub const DEFAULT_MIN_TIMELOCK_DELAY: u64 = 24 * 60 * 60; // 24 hours
 
 /// Oracle price sanity band: minimum allowed price in basis points relative to reference.
 /// A price below this threshold is considered invalid.
@@ -471,6 +491,9 @@ pub enum DataKey {
     /// Accumulated paused seconds for the current billing period.
     /// Persistent-tier key, appended to preserve existing discriminants.
     PausedDuration(u32),
+    /// Governance-settable minimum timelock delay in seconds (#786).
+    /// Appended to preserve existing discriminants.
+    MinTimelockDelay,
 }
 
 impl DataKey {
@@ -570,6 +593,7 @@ impl DataKey {
             DataKey::KycRequired => 90,
             DataKey::PauseStart(_) => 91,
             DataKey::PausedDuration(_) => 92,
+            DataKey::MinTimelockDelay => 93,
         }
     }
 
@@ -670,6 +694,7 @@ pub const KNOWN_INSTANCE_KEY_DISCRIMINANTS: &[u32] = &[
     84, // DisputeWindowSecs
     86, // MerchantCreditLimits(Address)
     90, // KycRequired
+    93, // MinTimelockDelay
 ];
 
 /// Returns `true` if `discriminant` is a recognised instance-storage key.
@@ -1016,6 +1041,16 @@ pub const MIN_DISPUTE_WINDOW_SECS: u64 = 24 * 60 * 60; // 24 hours
 /// for an unreasonable length of time, effectively freezing them forever if
 /// set to a pathological value such as `u64::MAX`.
 pub const MAX_DISPUTE_WINDOW_SECS: u64 = 90 * 24 * 60 * 60; // 90 days
+
+/// Error returned when a guardian removal would drop the guardian set below
+/// [`MIN_GUARDIANS`] (#787).
+#[contracterror]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum MinGuardiansError {
+    /// Removing the guardian would leave fewer than `MIN_GUARDIANS` guardians.
+    MinGuardiansNotMet = 1,
+}
 
 /// Hold window (in seconds) applied to a cancellation refund before the
 /// subscriber can claim it.
@@ -1524,6 +1559,8 @@ pub enum Error {
     PlanDeprecated = 4015,
     /// The merchant does not have active KYC when KYC-required charging is enabled.
     KycRequired = 4016,
+    /// A KYC record has already been attached to this merchant; use revoke first.
+    KycAlreadyAttached = 4017,
 
     // --- Accounting (5000-5099) ---
     /// Insufficient balance in the subscription vault.
@@ -2685,6 +2722,13 @@ pub struct SubscriberCapReachedEvent {
 /// Short topic for [`FundsDepositedEvent`].
 pub const TOPIC_DEPOSITED: Symbol = symbol_short!("deposited");
 
+/// Schema version for [`FundsDepositedEvent`].
+///
+/// Bumped to 5 when `prepaid_balance` was added (issue #769) so subscribers
+/// can confirm the post-deposit prepaid balance directly from the receipt
+/// without a follow-up query.
+pub const FUNDS_DEPOSITED_EVENT_SCHEMA_VERSION: u32 = 5;
+
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct FundsDepositedEvent {
@@ -2693,6 +2737,41 @@ pub struct FundsDepositedEvent {
     pub token: Address,
     pub amount: i128,
     pub new_balance: i128,
+    /// Updated prepaid balance after the deposit (issue #769).
+    pub prepaid_balance: i128,
+    pub timestamp: u64,
+    pub schema_version: u32,
+    pub contract_id: Address,
+}
+
+/// Schema version for [`SubscriptionTransferredEvent`].
+pub const SUBSCRIPTION_TRANSFERRED_EVENT_SCHEMA_VERSION: u32 = 1;
+
+/// Event emitted when a subscriber transfers subscription ownership to a new
+/// subscriber address (issue #766).
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct SubscriptionTransferredEvent {
+    pub subscription_id: u32,
+    pub old_subscriber: Address,
+    pub new_subscriber: Address,
+    pub timestamp: u64,
+    pub schema_version: u32,
+    pub contract_id: Address,
+}
+
+/// Schema version for [`SpendingCapUpdatedEvent`].
+pub const SPENDING_CAP_UPDATED_EVENT_SCHEMA_VERSION: u32 = 1;
+
+/// Event emitted when a subscriber sets or clears the per-billing-interval
+/// spending cap for a subscription (issue #768).
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct SpendingCapUpdatedEvent {
+    pub subscription_id: u32,
+    pub subscriber: Address,
+    /// New per-interval cap, or `None` when the cap has been cleared.
+    pub interval_spending_cap: Option<i128>,
     pub timestamp: u64,
     pub schema_version: u32,
     pub contract_id: Address,
@@ -2725,6 +2804,27 @@ pub struct SubscriptionChargedEvent {
 pub struct BatchSizeWarningEvent {
     pub batch_size: u32,
     pub recommended_max_size: u32,
+    pub schema_version: u32,
+    pub contract_id: Address,
+}
+
+/// Short topic for [`BatchChargeCompletedEvent`].
+pub const TOPIC_BATCH_CHARGE_COMPLETED: Symbol = symbol_short!("batch_chg");
+
+/// Summary event emitted once per `batch_charge` invocation instead of one
+/// per-subscription event, keeping the ledger entry count bounded in tight
+/// loops (#776).
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct BatchChargeCompletedEvent {
+    /// Total number of subscription ids processed in the batch.
+    pub processed: u32,
+    /// Number of subscriptions charged successfully.
+    pub succeeded: u32,
+    /// Number of subscriptions that failed to charge.
+    pub failed: u32,
+    pub timestamp: u64,
+    /// Event schema version for backwards-compatible indexer decoding.
     pub schema_version: u32,
     pub contract_id: Address,
 }
@@ -2966,10 +3066,45 @@ pub struct SubscriptionResumedEvent {
 #[derive(Clone, Debug)]
 pub struct SubscriptionExpiredEvent {
     pub subscription_id: u32,
+    /// The expiration timestamp that was crossed when the subscription expired.
+    pub expires_at: u64,
     pub timestamp: u64,
     pub schema_version: u32,
     pub batch_nonce: Option<u64>,
     pub contract_id: Address,
+}
+
+/// Emit a [`SubscriptionExpiredEvent`] the first time an expired subscription
+/// is touched.
+///
+/// Uses `DataKey::ExpirationEventEmitted(subscription_id)` as a one-shot flag
+/// so off-chain indexers observe exactly one expiration event per subscription
+/// even when the expired record is read or updated repeatedly. Returns `true`
+/// if the event was emitted by this call, `false` if it had already been
+/// emitted for this subscription.
+pub fn emit_subscription_expired_once(
+    env: &Env,
+    subscription_id: u32,
+    expires_at: u64,
+    batch_nonce: Option<u64>,
+) -> bool {
+    let flag_key = DataKey::ExpirationEventEmitted(subscription_id);
+    if env.storage().persistent().get::<_, bool>(&flag_key).unwrap_or(false) {
+        return false;
+    }
+    env.storage().persistent().set(&flag_key, &true);
+
+    let event = SubscriptionExpiredEvent {
+        subscription_id,
+        expires_at,
+        timestamp: env.ledger().timestamp(),
+        schema_version: SUBSCRIPTION_EXPIRED_EVENT_SCHEMA_VERSION,
+        batch_nonce,
+        contract_id: env.current_contract_address(),
+    };
+    env.events()
+        .publish((Symbol::new(env, "subscription_expired"),), event);
+    true
 }
 
 /// Event emitted when a subscription's ledger-sequence expiration bound is
@@ -3706,6 +3841,28 @@ pub struct MerchantRevokedEvent {
     pub contract_id: Address,
 }
 
+/// Event emitted when the admin adds a merchant to the blocklist (#760).
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct MerchantBlockedEvent {
+    pub merchant: Address,
+    pub admin: Address,
+    pub timestamp: u64,
+    pub schema_version: u32,
+    pub contract_id: Address,
+}
+
+/// Event emitted when the admin removes a merchant from the blocklist (#760).
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct MerchantUnblockedEvent {
+    pub merchant: Address,
+    pub admin: Address,
+    pub timestamp: u64,
+    pub schema_version: u32,
+    pub contract_id: Address,
+}
+
 /// Emitted when the admin sets or clears a per-merchant protocol fee override.
 ///
 /// `fee_bps` is `Some(value)` when an override is set, and `None` when it is cleared.
@@ -3988,8 +4145,8 @@ pub fn denormalize_amount(env: &Env, token: &Address, amount: i128) -> Result<i1
 #[cfg(test)]
 mod event_topic_tests {
     use super::{
-        TOPIC_CAP_REACH, TOPIC_CHARGED, TOPIC_CREATED, TOPIC_DEPOSITED, TOPIC_ONE_OFF_CHARGED,
-        TOPIC_RECOVERY, TOPIC_WITHDRAWN,
+        TOPIC_BATCH_CHARGE_COMPLETED, TOPIC_CAP_REACH, TOPIC_CHARGED, TOPIC_CREATED,
+        TOPIC_DEPOSITED, TOPIC_ONE_OFF_CHARGED, TOPIC_RECOVERY, TOPIC_WITHDRAWN,
     };
     use soroban_sdk::testutils::Events;
     use soroban_sdk::{xdr::ToXdr, Env, FromVal, Symbol};
@@ -4008,6 +4165,7 @@ mod event_topic_tests {
             ("withdrawn", TOPIC_WITHDRAWN),
             ("cap_reach", TOPIC_CAP_REACH),
             ("oneoff_ch", TOPIC_ONE_OFF_CHARGED),
+            ("batch_chg", TOPIC_BATCH_CHARGE_COMPLETED),
         ];
 
         for (_, topic) in topics.iter() {

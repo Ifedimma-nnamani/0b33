@@ -47,37 +47,44 @@ The enum is defined in `contracts/subscription_vault/src/types.rs`. Transition r
 ### Active
 
 - **Meaning:** Subscription is active and eligible for charging. Charges succeed when interval has elapsed and balance is sufficient.
-- **How entered:** Created by `create_subscription` (initial status); or by `resume_subscription` from Paused or InsufficientBalance.
-- **How exited:** `pause_subscription` → Paused; `cancel_subscription` → Cancelled; or a failed charge (insufficient balance) → InsufficientBalance (automatic inside `charge_one`).
-- **Charges:** Allowed. `charge_subscription` and `batch_charge` call `charge_one`, which runs only when status is Active.
+- **How entered:** Created by `create_subscription` (initial status); `resume_subscription` from `Paused`, `GracePeriod`, or `InsufficientBalance`; or a successful deferred charge from `GracePeriod` (or `InsufficientBalance` once the interval has elapsed).
+- **How exited:** `pause_subscription` → `Paused`; `cancel_subscription` (or lifetime cap / scheduled `cancel_at`) → `Cancelled`; a failed charge (insufficient balance) → `GracePeriod` (when `grace_period_seconds > 0`) or `InsufficientBalance` (when `grace_period_seconds == 0`); or an elapsed expiration bound → `Expired`.
+- **Charges:** Allowed. `charge_subscription` and `batch_charge` call `charge_one`, which runs when status is `Active` or `GracePeriod` (and can also attempt recovery from `InsufficientBalance` once the interval has elapsed).
 
 ### Paused
 
 - **Meaning:** Temporarily suspended; no charges are processed.
-- **How entered:** `pause_subscription` from Active (authorizer: subscriber or merchant).
-- **How exited:** `resume_subscription` → Active; `cancel_subscription` → Cancelled.
+- **How entered:** `pause_subscription` from `Active` (authorizer: subscriber or merchant), or automatic auto-pause from `InsufficientBalance` when consecutive charge failures reach `auto_pause_threshold`.
+- **How exited:** `resume_subscription` → `Active`; `cancel_subscription` → `Cancelled`; or an elapsed expiration bound → `Expired`.
 - **Charges:** Not allowed. Charge returns `Error::NotActive` (1002) without changing state.
 
 ### Cancelled
 
-- **Meaning:** Permanently terminated. No further state changes or charges.
-- **How entered:** `cancel_subscription` from Active, Paused, or InsufficientBalance.
-- **How exited:** None. Terminal state; no transitions out (any attempt returns `Error::InvalidStatusTransition`).
+- **Meaning:** Permanently terminated. No further billing or reactivation.
+- **How entered:** `cancel_subscription` from `Active`, `Paused`, `GracePeriod`, or `InsufficientBalance` (or automatic cancellation inside `charge_one` on lifetime cap exhaustion or scheduled `cancel_at`).
+- **How exited:** `cleanup_subscription` → `Archived` only. No reactivation or other transitions out (any other attempt returns `Error::InvalidStatusTransition`).
 - **Charges:** Not allowed. Charge returns `Error::NotActive` (1002).
 
 ### Expired
 
 - **Meaning:** The subscription's expiration bound has elapsed. Expiration is terminal.
-- **How entered:** Automatically when an operation detects an elapsed wall-clock or ledger-sequence expiration bound.
-- **How exited:** `cleanup_subscription` → Archived only. The legacy admin reactivation entrypoint is retained for ABI compatibility but rejects expired subscriptions.
+- **How entered:** Automatically when an operation detects an elapsed wall-clock or ledger-sequence expiration bound from `Active`, `Paused`, `GracePeriod`, or `InsufficientBalance`.
+- **How exited:** `cleanup_subscription` → `Archived` only. The legacy admin reactivation entrypoint is retained for ABI compatibility but rejects expired subscriptions.
 - **Deposits and charges:** Not allowed. Direct, delegated, and bulk deposits return an expiration failure; charges return `Error::SubscriptionExpired` (4003).
+
+### Archived
+
+- **Meaning:** Final read-only state after terminal cleanup; core fields and remaining withdrawable `prepaid_balance` are preserved.
+- **How entered:** `cleanup_subscription` from `Cancelled` or `Expired`.
+- **How exited:** None. Final terminal state; no transitions out.
+- **Charges:** Not allowed. Charge returns `Error::NotActive` (1002).
 
 ### InsufficientBalance
 
-- **Meaning:** A stored non-active state representing a subscription that requires topping up and explicit resume before future charges can proceed.
-- **How entered:** Automatically when a charge attempt remains underfunded after grace eligibility has elapsed.
-- **How exited:** `resume_subscription` → Active (only when `prepaid_balance >= amount`); `cancel_subscription` → Cancelled. The contract does **not** auto-transition to Active on deposit.
-- **Charges:** Not allowed. Charge returns `Error::NotActive` (1002).
+- **Meaning:** A stored non-active state representing a subscription that requires topping up and recovery (via `resume_subscription` or an eligible charge) before billing proceeds normally.
+- **How entered:** Automatically on a failed charge from `Active` when `grace_period_seconds == 0`, or on a failed charge from `GracePeriod` once the grace window has elapsed (`GracePeriod → InsufficientBalance`).
+- **How exited:** `resume_subscription` → `Active` (only when `prepaid_balance >= amount`); `cancel_subscription` → `Cancelled`; automatic auto-pause → `Paused` when consecutive failures reach `auto_pause_threshold`; an elapsed expiration bound → `Expired`; or a successful charge once the billing interval has elapsed → `Active`. The contract does **not** auto-transition to `Active` on deposit.
+- **Charges:** Blocked with `Error::NotActive` (1002) while `now < last_payment_timestamp + interval_seconds`. Once the interval has elapsed, a charge attempt may succeed (recovering to `Active`) or fail again.
 
 ### GracePeriod
 
@@ -114,20 +121,23 @@ subscription goes directly to `InsufficientBalance`.
 | From | To | Trigger |
 |------|-----|--------|
 | Active | Paused | `pause_subscription(subscription_id, authorizer)` |
-| Active | Cancelled | `cancel_subscription(subscription_id, authorizer)` |
-| Active | GracePeriod | Charge attempted, insufficient funds, and grace still active |
-| Active | InsufficientBalance | Charge attempted, insufficient funds, and grace elapsed |
+| Active | Cancelled | `cancel_subscription(subscription_id, authorizer)` (or lifetime cap / scheduled `cancel_at`) |
+| Active | GracePeriod | Charge attempted, insufficient funds, and `grace_period_seconds > 0` |
+| Active | InsufficientBalance | Charge attempted, insufficient funds, and `grace_period_seconds == 0` |
 | Active | Expired | An operation detects an elapsed expiration bound |
 | GracePeriod | GracePeriod | Repeated failed charge while still in grace |
-| GracePeriod | InsufficientBalance | Failed charge after grace expiry |
+| GracePeriod | InsufficientBalance | Failed charge after grace expiry (`now >= grace_start_timestamp + grace_period_seconds`) |
 | GracePeriod | Active | Successful charge or `resume_subscription` with sufficient prepaid balance |
-| GracePeriod | Cancelled | `cancel_subscription(subscription_id, authorizer)` |
+| GracePeriod | Cancelled | `cancel_subscription(subscription_id, authorizer)` (or lifetime cap / scheduled `cancel_at`) |
 | GracePeriod | Expired | An operation detects an elapsed expiration bound |
 | Paused | Active | `resume_subscription(subscription_id, authorizer)` |
 | Paused | Cancelled | `cancel_subscription(subscription_id, authorizer)` |
-| InsufficientBalance | Active | `resume_subscription(subscription_id, authorizer)` |
+| Paused | Expired | An operation detects an elapsed expiration bound |
+| InsufficientBalance | Active | `resume_subscription(subscription_id, authorizer)` or successful charge after interval |
+| InsufficientBalance | Paused | Auto-pause when consecutive failures reach `auto_pause_threshold` |
 | InsufficientBalance | Cancelled | `cancel_subscription(subscription_id, authorizer)` |
 | InsufficientBalance | Expired | An operation detects an elapsed expiration bound |
+| Cancelled | Archived | `cleanup_subscription(subscription_id, authorizer)` |
 | Expired | Archived | `cleanup_subscription(subscription_id, authorizer)` |
 | *any* | Same | Idempotent: transition to same status is always allowed (e.g. cancel when already Cancelled) |
 
@@ -137,13 +147,17 @@ Implementation: `validate_status_transition` in `contracts/subscription_vault/sr
 
 | From | To | Result |
 |------|-----|--------|
-| Cancelled | Active | `Error::InvalidStatusTransition` (400) — terminal state |
-| Cancelled | Paused | `Error::InvalidStatusTransition` (400) |
-| Cancelled | InsufficientBalance | `Error::InvalidStatusTransition` (400) |
+| Cancelled | Active | `Error::InvalidStatusTransition` (4001) — terminal state |
+| Cancelled | Paused | `Error::InvalidStatusTransition` (4001) |
+| Cancelled | GracePeriod | `Error::InvalidStatusTransition` (4001) |
+| Cancelled | InsufficientBalance | `Error::InvalidStatusTransition` (4001) |
+| Cancelled | Expired | `Error::InvalidStatusTransition` (4001) — use `cleanup_subscription` to `Archived` |
 | Paused | InsufficientBalance | Not reachable (charges not run when Paused) |
-| InsufficientBalance | Paused | `Error::InvalidStatusTransition` (400) — must resume or cancel |
-| Expired | Active | `Error::InvalidStatusTransition` (400) — terminal state; cannot resume or recharge |
-| GracePeriod | Paused | `Error::InvalidStatusTransition` (400) — pause is only supported from Active |
+| Paused | GracePeriod | `Error::InvalidStatusTransition` (4001) |
+| Expired | Active | `Error::InvalidStatusTransition` (4001) — terminal state; cannot resume or recharge |
+| Archived | *any* | `Error::InvalidStatusTransition` (4001) — final terminal state |
+| GracePeriod | Paused | `Error::InvalidStatusTransition` (4001) — pause is only supported from Active |
+| Active / Paused / GracePeriod / InsufficientBalance | Archived | `Error::InvalidStatusTransition` (4001) — must transition through `Cancelled` or `Expired` first |
 
 ### State diagram
 
@@ -155,12 +169,27 @@ flowchart LR
   Start -->|create_subscription| Active
   Active -->|pause_subscription| Paused
   Active -->|cancel_subscription| Cancelled
-  Active -->|"charge fails"| InsufficientBalance
+  Active -->|"charge fails (grace > 0)"| GracePeriod
+  Active -->|"charge fails (grace == 0)"| InsufficientBalance
+  Active -->|expiration elapsed| Expired
+
+  GracePeriod -->|"charge fails (in grace)"| GracePeriod
+  GracePeriod -->|"charge fails (grace expired)"| InsufficientBalance
+  GracePeriod -->|"charge succeeds / resume_subscription"| Active
+  GracePeriod -->|cancel_subscription| Cancelled
+  GracePeriod -->|expiration elapsed| Expired
+
   Paused -->|resume_subscription| Active
   Paused -->|cancel_subscription| Cancelled
-  InsufficientBalance -->|resume_subscription| Active
+  Paused -->|expiration elapsed| Expired
+
+  InsufficientBalance -->|"resume_subscription / charge succeeds"| Active
+  InsufficientBalance -->|"auto-pause threshold"| Paused
   InsufficientBalance -->|cancel_subscription| Cancelled
-  Cancelled --> Terminal[Terminal]
+  InsufficientBalance -->|expiration elapsed| Expired
+
+  Cancelled -->|cleanup_subscription| Archived
+  Expired -->|cleanup_subscription| Archived
 ```
 
 ---
@@ -208,11 +237,11 @@ All three use `validate_status_transition` before updating status.
 
 ## Invariants and Edge Cases
 
-1. **Only Active and GracePeriod subscriptions are charged.** Paused, Cancelled, and InsufficientBalance return `Error::NotActive` (1002) immediately.
+1. **Only Active and GracePeriod subscriptions are charged during normal billing.** `Paused`, `Cancelled`, and `Archived` return `Error::NotActive` (4002) immediately, `Expired` returns `Error::SubscriptionExpired` (4003), and `InsufficientBalance` returns `Error::NotActive` (4002) until the next billing interval has elapsed.
 
 2. **Failed interval charges persist only recoverable state transitions.** Financial accounting fields (`prepaid_balance`, `lifetime_charged`, merchant balances, statements) are unchanged on insufficient balance.
 
-3. **Cancelled is terminal.** No transitions out of Cancelled; resume and all other status changes from Cancelled return `Error::InvalidStatusTransition` (400).
+3. **Cancelled is terminal for billing.** No reactivation or billing transitions out of `Cancelled`; only `cleanup_subscription` can move it to `Archived`, and all other status changes from `Cancelled` return `Error::InvalidStatusTransition` (4001).
 
 4. **Idempotent same-status.** Transitioning to the same status (e.g. calling cancel when already Cancelled) is allowed by `validate_status_transition`, so callers can safely retry.
 
@@ -307,6 +336,6 @@ These expectations are intended to make reviews fast: if a future change alters 
 |------|------|-------------|
 | Entrypoints | `contracts/subscription_vault/src/lib.rs` | Public API: create, deposit, charge, cancel, pause, resume, batch_charge, queries. |
 | Lifecycle (create, cancel, pause, resume) | `contracts/subscription_vault/src/subscription.rs` | `do_create_subscription`, `do_deposit_funds`, `do_cancel_subscription`, `do_pause_subscription`, `do_resume_subscription`. |
-| Single charge and Active → InsufficientBalance | `contracts/subscription_vault/src/charge_core.rs` | `charge_one`: only runs when Active; on balance failure sets status to InsufficientBalance. |
+| Single charge and grace/insufficient transitions | `contracts/subscription_vault/src/charge_core.rs` | `charge_one`: runs on `Active`/`GracePeriod` (and interval-elapsed `InsufficientBalance`); transitions to `GracePeriod` or `InsufficientBalance` on underfunded charges, and from `GracePeriod` to `InsufficientBalance` once grace expires. |
 | Transition rules | `contracts/subscription_vault/src/state_machine.rs` | `validate_status_transition`, `get_allowed_transitions`, `can_transition`. |
 | Types | `contracts/subscription_vault/src/types.rs` | `Subscription`, `SubscriptionStatus`, `Error`, `BatchChargeResult`. |

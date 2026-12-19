@@ -156,6 +156,18 @@ fn accepted_token_decimals_key(token: &Address) -> DataKey {
     DataKey::TokenDecimals(token.clone())
 }
 
+/// Validate that a configured `min_topup` value is strictly positive.
+///
+/// A zero (or negative) minimum top-up would allow trivially small deposits,
+/// so both `do_init` and `do_set_min_topup` reject it with
+/// [`Error::InvalidAmount`].
+fn validate_min_topup(min_topup: i128) -> Result<(), Error> {
+    if min_topup <= 0 {
+        return Err(Error::InvalidAmount);
+    }
+    Ok(())
+}
+
 pub fn do_init(
     env: &Env,
     token: Address,
@@ -167,9 +179,7 @@ pub fn do_init(
     if has_config(env, &DataKey::Token) || has_config(env, &DataKey::Admin) {
         return Err(Error::AlreadyInitialized);
     }
-    if min_topup <= 0 {
-        return Err(Error::InvalidAmount);
-    }
+    validate_min_topup(min_topup)?;
     if token_decimals > 19 {
         return Err(Error::InvalidTokenDecimals);
     }
@@ -330,13 +340,37 @@ pub fn is_multisig_enabled(env: &Env) -> bool {
     !crate::governance::list_guardians(env).is_empty()
 }
 
+/// Minimum number of guardians that must remain configured at all times.
+///
+/// Removing guardians must never be able to reduce the set below this floor,
+/// otherwise the quorum required for governance proposals becomes permanently
+/// unreachable and the contract is left ungovernable (issue #787).
+pub const MIN_GUARDIANS: u32 = 3;
+
+/// Guard used by guardian-removal entrypoints to enforce [`MIN_GUARDIANS`].
+///
+/// Returns [`Error::InvalidInput`] when removing a guardian would leave the
+/// guardian set below the minimum, so the contract always retains enough
+/// guardians to reach quorum.
+pub fn ensure_min_guardians_after_removal(env: &Env) -> Result<(), Error> {
+    let current = crate::governance::list_guardians(env).len();
+    if current <= MIN_GUARDIANS {
+        return Err(Error::InvalidInput);
+    }
+    Ok(())
+}
+
+/// Admin-side helper that reads the governance timelock delay from storage,
+/// falling back to the governance module's default only when unset.
+pub fn get_governance_timelock_delay(env: &Env) -> u64 {
+    crate::governance::get_timelock_delay(env)
+}
+
 // ── Configuration Functions ───────────────────────────────────────────────────
 
 pub fn do_set_min_topup(env: &Env, admin: Address, min_topup: i128) -> Result<(), Error> {
     require_admin_auth(env, &admin)?;
-    if min_topup <= 0 {
-        return Err(Error::InvalidAmount);
-    }
+    validate_min_topup(min_topup)?;
     let old_min_topup = get_min_topup(env).unwrap_or(0);
     enforce_config_cooldown(env, "MinTopup")?;
     write_config(env, &DataKey::MinTopup, &min_topup);
@@ -659,14 +693,19 @@ pub(crate) fn execute_batch_charge(
     // Cache merchant pause/vacation status across subscriptions in the batch.
     let mut merchant_cache: Map<Address, (bool, bool)> = Map::new(env);
     let mut results = Vec::new(env);
-    
+    let mut processed: u32 = 0;
+    let mut succeeded: u32 = 0;
+    let mut failed: u32 = 0;
+
     for (idx, id) in subscription_ids.iter().enumerate() {
+        processed = processed.saturating_add(1);
         // Reject duplicate IDs within the same batch.  Without this guard a
         // caller could list the same subscription twice and charge it twice
         // inside a single transaction, bypassing the interval check because
         // the second charge reads the already-updated ChargedPeriod written
         // by the first charge in the same transaction context.
         if seen.contains_key(id) {
+            failed = failed.saturating_add(1);
             results.push_back(BatchChargeResult {
                 subscription_id: id,
                 success: false,
@@ -686,7 +725,22 @@ pub(crate) fn execute_batch_charge(
         // `idx` (shorter keys vec) is silently treated as no key for that ID.
         let idem_key: Option<soroban_sdk::BytesN<32>> = idem_keys
             .and_then(|keys| keys.get(idx as u32));
-        let r = charge_one(env, id, now, idem_key, admin_ref, Some(&mut merchant_cache), emergency_stop_active);
+        // Read the subscription once and thread the cached struct through the
+        // charge path so `charge_one` does not re-read it from storage.
+        let cached_sub: Option<Subscription> = env
+            .storage()
+            .persistent()
+            .get::<_, Subscription>(&DataKey::Sub(id));
+        let r = charge_one(
+            env,
+            id,
+            now,
+            idem_key,
+            admin_ref,
+            Some(&mut merchant_cache),
+            emergency_stop_active,
+            cached_sub,
+        );
         let res = match r {
             Ok(ChargeExecutionResult::Charged) => BatchChargeResult {
                 subscription_id: id,
@@ -726,8 +780,27 @@ pub(crate) fn execute_batch_charge(
                 error: Some(e),
             },
         };
+        if res.success {
+            succeeded = succeeded.saturating_add(1);
+        } else {
+            failed = failed.saturating_add(1);
+        }
         results.push_back(res);
     }
+
+    // Emit a single aggregated summary event instead of one event per
+    // subscription, keeping ledger entry growth bounded for large batches.
+    env.events().publish(
+        (Symbol::new(env, "batch_charge_completed"),),
+        crate::types::BatchChargeCompletedEvent {
+            processed,
+            succeeded,
+            failed,
+            timestamp: now,
+            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+        },
+    );
+
     results
 }
 
@@ -840,7 +913,7 @@ pub fn do_charge_subscription(
 
     let now = env.ledger().timestamp();
     let emergency_stop_active = read_config(env, &crate::types::DataKey::EmergencyStop).unwrap_or(false);
-    charge_one(env, subscription_id, now, None, None, None, emergency_stop_active)
+    charge_one(env, subscription_id, now, None, None, None, emergency_stop_active, None)
 }
 
 /// Performs a single usage-based charge. Admin only.

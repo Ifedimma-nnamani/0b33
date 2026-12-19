@@ -164,6 +164,22 @@ pub fn reject_null_bytes(s: &String) -> Result<(), Error> {
     Ok(())
 }
 
+/// Reject a non-positive `min_topup` value.
+///
+/// A zero (or negative) minimum top-up would allow trivially small deposits,
+/// defeating the purpose of the threshold. This guard is shared by the admin
+/// setter and the `init` path.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidAmount`] when `min_topup <= 0`.
+pub fn validate_min_topup(min_topup: i128) -> Result<(), Error> {
+    if min_topup <= 0 {
+        return Err(Error::InvalidAmount);
+    }
+    Ok(())
+}
+
 /// Reject a zero `interval_seconds` value.
 //
 // A zero interval would allow a subscription to be charged on every ledger
@@ -195,5 +211,42 @@ pub fn reject_contract_self(env: &Env, addr: &Address) -> Result<(), Error> {
     if *addr == env.current_contract_address() {
         return Err(Error::InvalidInput);
     }
+    Ok(())
+}
+
+/// Reject a non-positive per-interval spending cap.
+///
+/// A spending cap is a safety guardrail limiting the maximum amount that can
+/// be charged to a subscriber within a single billing interval. A cap of zero
+/// or a negative value would either block all charges or be meaningless, so
+/// both are rejected here.
+///
+/// # Errors
+//
+/// Returns [`Error::InvalidAmount`] when `cap <= 0`.
+pub fn validate_spending_cap(cap: i128) -> Result<(), Error> {
+    if cap <= 0 {
+        return Err(Error::InvalidAmount);
+    }
+    Ok(())
+}
+
+/// Validate the target of a subscription ownership transfer.
+///
+/// Rejects:
+/// - Self-transfers, where `new_subscriber == current_subscriber`.
+/// - Transfers to the contract's own address (via [`reject_contract_self`]).
+///
+/// This helper performs **no** auth checks; callers must still require auth
+/// from both the current and new subscriber.
+pub fn validate_transfer_target(
+    env: &Env,
+    current_subscriber: &Address,
+    new_subscriber: &Address,
+) -> Result<(), Error> {
+    if new_subscriber == current_subscriber {
+        return Err(Error::InvalidInput);
+    }
+    reject_contract_self(env, new_subscriber)?;
     Ok(())
 }

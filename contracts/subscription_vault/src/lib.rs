@@ -93,6 +93,7 @@ pub use types::{
     ProposalCancelledEvent,
     ProposalExecutedEvent, ProposalKind, ProposalSubmittedEvent, ProposalVotedEvent,
     ProtocolFeeConfiguredEvent, EVENT_SCHEMA_VERSION, CANCELLATION_ESCROW_WINDOW_SECS,
+    FundsDepositedEvent, SubscriptionTransferredEvent, IntervalSpendingCapSetEvent,
 };
 
 // ── Stub modules for features not yet extracted to separate files ─────────────
@@ -954,6 +955,9 @@ impl SubscriptionVault {
     }
 
     /// Update the minimum top-up threshold. Admin only.
+    ///
+    /// `min_topup` must be strictly positive; a zero (or negative) value is
+    /// rejected with [`Error::InvalidAmount`].
     pub fn set_min_topup(env: Env, admin: Address, min_topup: i128) -> Result<(), Error> {
         admin::do_set_min_topup(&env, admin, min_topup)
     }
@@ -1168,13 +1172,25 @@ impl SubscriptionVault {
         let current_config = crate::oracle::get_oracle_config(&env);
         if let Some(new_oracle) = oracle.as_ref() {
             if current_config.oracle.as_ref() != Some(new_oracle) {
+                // A direct admin call cannot change the oracle address — it must
+                // go through a governance proposal.  Translate the generic
+                // "no matching proposal" lookup failure into the more precise
+                // `GovernanceRequired` so callers get a clear policy signal
+                // rather than an implementation-level lookup error.
                 let proposal_id = admin::require_multisig_approval(
                     &env,
                     crate::types::ProposalKind::SetOracleConfig,
                     new_oracle,
                     None,
                     0,
-                )?;
+                )
+                .map_err(|e| {
+                    if e == Error::MultiSigProposalNotFound {
+                        Error::GovernanceRequired
+                    } else {
+                        e
+                    }
+                })?;
                 admin::consume_multisig_proposal(&env, proposal_id)?;
             }
         }
@@ -1260,6 +1276,12 @@ impl SubscriptionVault {
     /// least one successful result consume it. See `docs/batch_charge.md`.
     /// Accepted batches above [`BATCH_RECOMMENDED_SIZE`] (50) emit a
     /// `batch_size_warning` event; they are still processed normally.
+    ///
+    /// # Events
+    ///
+    /// Rather than emitting one event per subscription (which bloats the ledger
+    /// entry count in tight loops), a successful batch emits a single
+    /// `BatchChargeCompleted` summary event describing the batch outcome.
     ///
     /// An empty batch is a no-op that returns an empty vector.
     ///
@@ -2717,6 +2739,37 @@ impl SubscriptionVault {
         subscription::do_accept_transfer(&env, subscription_id, to)
     }
 
+    /// Transfer subscription ownership directly to a new subscriber.
+    ///
+    /// Both the current `subscriber` and the `new_subscriber` must authorize
+    /// the call (mutual auth).
+    pub fn transfer_subscription(
+        env: Env,
+        subscription_id: u32,
+        subscriber: Address,
+        new_subscriber: Address,
+    ) -> Result<(), Error> {
+        let _guard = crate::reentrancy::ReentrancyGuard::lock(&env, "transfer_subscription")?;
+        subscription::do_transfer_subscription(&env, subscription_id, subscriber, new_subscriber)
+    }
+
+    /// Set (or clear, with `cap = None`) a maximum chargeable amount per
+    /// billing interval for a subscription. Subscriber only.
+    pub fn set_interval_spending_cap(
+        env: Env,
+        subscription_id: u32,
+        subscriber: Address,
+        cap: Option<i128>,
+    ) -> Result<(), Error> {
+        subscription::do_set_interval_spending_cap(&env, subscription_id, subscriber, cap)
+    }
+
+    /// Return the total amount charged to date for a subscription, accumulated
+    /// from all successful charge events.
+    pub fn get_total_charged(env: Env, subscription_id: u32) -> i128 {
+        queries::get_total_charged(&env, subscription_id)
+    }
+
     /// Veto a pending transfer as the merchant.
     pub fn veto_transfer(env: Env, subscription_id: u32, merchant: Address) -> Result<(), Error> {
         let _guard = crate::reentrancy::ReentrancyGuard::lock(&env, "veto_transfer")?;
@@ -4044,6 +4097,32 @@ impl SubscriptionVault {
         admin::get_protocol_fee_bps(&env)
     }
 
+    /// Set a per-merchant protocol fee override (in basis points). Admin only.
+    pub fn set_merchant_fee_override(
+        env: Env,
+        admin: Address,
+        merchant: Address,
+        fee_bps: u32,
+    ) -> Result<(), Error> {
+        admin::require_admin_auth(&env, &admin)?;
+        merchant::set_merchant_fee_override(&env, merchant, fee_bps)
+    }
+
+    /// Clear a per-merchant protocol fee override. Admin only.
+    pub fn clear_merchant_fee_override(
+        env: Env,
+        admin: Address,
+        merchant: Address,
+    ) -> Result<(), Error> {
+        admin::require_admin_auth(&env, &admin)?;
+        merchant::clear_merchant_fee_override(&env, merchant)
+    }
+
+    /// Returns whether KYC is required for onboarding.
+    pub fn is_kyc_required(env: Env) -> bool {
+        queries::is_kyc_required(&env)
+    }
+
     // ── Governance (Quorum-based proposals) ──────────────────────────────────
 
     /// Submit a governance proposal for a privileged action.
@@ -4268,6 +4347,31 @@ impl SubscriptionVault {
         merchant: Address,
     ) -> Option<crate::types::MerchantConfig> {
         merchant::get_merchant_config(&env, merchant)
+    }
+
+    /// Attach a KYC attestation to a merchant. Admin only.
+    ///
+    /// Fails with `Error::KycAlreadyAttached` if an active KYC record is already
+    /// present for this merchant.
+    pub fn attach_merchant_kyc(
+        env: Env,
+        admin: Address,
+        merchant: Address,
+        attestation_hash: soroban_sdk::Bytes,
+    ) -> Result<(), Error> {
+        merchant::attach_merchant_kyc(&env, admin, merchant, attestation_hash)
+    }
+
+    /// Revoke a merchant's KYC attestation. Admin only.
+    ///
+    /// After revocation `withdraw_merchant_funds` returns `Error::Forbidden`.
+    /// Fails with `Error::NotFound` if no KYC record exists for this merchant.
+    pub fn revoke_merchant_kyc(
+        env: Env,
+        admin: Address,
+        merchant: Address,
+    ) -> Result<(), Error> {
+        merchant::revoke_merchant_kyc(&env, admin, merchant)
     }
 
     /// Returns the on-chain storage schema version compiled into this binary.
